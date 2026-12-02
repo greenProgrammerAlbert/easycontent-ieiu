@@ -22,32 +22,22 @@ create table if not exists users(id integer primary key, name text);
 create table if not exists teams(id integer primary key autoincrement, name text, code text unique, created integer);
 create table if not exists members(team integer, user integer, role text default 'none', primary key(team,user));
 create table if not exists requests(team integer, user integer, by integer, ts integer, primary key(team,user));
-<<<<<<< HEAD
 create table if not exists transfers(team integer primary key, target integer, ts integer);
 create table if not exists depts(id integer primary key autoincrement, team integer, name text);
 create table if not exists tasks(id integer primary key autoincrement, team integer, dept integer, title text, descr text default '', due text default '', status text default 'new', color text default '#999999', tags text default '', assignees text default '[]', created integer);
 create table if not exists comments(id integer primary key autoincrement, team integer, task integer, author integer, text text, files text default '[]', ts integer);
 create table if not exists files(id text primary key, team integer, owner integer, name text, type text, size integer, attached integer default 0, ts integer);`);
-=======
-create table if not exists depts(id integer primary key autoincrement, team integer, name text);
-create table if not exists tasks(id integer primary key autoincrement, team integer, dept integer, title text, descr text default '', due text default '', status text default 'new', color text default '#999999', tags text default '', assignees text default '[]', created integer);
-create table if not exists comments(id integer primary key autoincrement, team integer, task integer, author integer, text text, files text default '[]', ts integer);`);
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
 
 const one = (sql, ...a) => db.prepare(sql).get(...a);
 const member = (team, user) => one('select * from members where team=? and user=?', team, user);
 const nameOf = id => one('select name from users where id=?', id)?.name || String(id);
-<<<<<<< HEAD
 const teamName = id => one('select name from teams where id=?', id)?.name || '';
-=======
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
 const ids = (sql, ...a) => db.prepare(sql).all(...a).map(x => x.user);
 const owners = team => ids("select user from members where team=? and role='owner'", team);
 const staff = team => ids("select user from members where team=? and role in ('owner','super','admin')", team);
 const saveUser = (id, name) => db.prepare('insert into users(id,name) values(?,?) on conflict(id) do update set name=excluded.name').run(id, name);
 const day = ms => new Date(ms).toLocaleDateString('sv', { timeZone: TZ });
 const newCode = () => crypto.randomBytes(6).toString('hex');
-<<<<<<< HEAD
 const clean = (v, max) => String(v ?? '').trim().slice(0, max);
 const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 const mayManage = (me, target) => target !== 'owner' && (me === 'owner' || (me === 'super' && target !== 'super') || (me === 'admin' && RANK[target] < 2));
@@ -86,14 +76,6 @@ function purge(team, user) {
     if (as.includes(user)) db.prepare('update tasks set assignees=? where id=?').run(JSON.stringify(as.filter(x => x !== user)), t.id);
   }
 }
-=======
-
-const bot = new Bot(BOT_TOKEN);
-await bot.init();
-const BOT_NAME = bot.botInfo.username;
-const kb = () => new InlineKeyboard().webApp('Открыть задачи', BASE_URL);
-const tell = (id, t, markup = kb()) => id && bot.api.sendMessage(id, t, { reply_markup: markup }).catch(() => {});
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
 
 bot.command('start', async c => {
   saveUser(c.from.id, [c.from.first_name, c.from.last_name].filter(Boolean).join(' '));
@@ -109,30 +91,20 @@ bot.command('start', async c => {
   }
   await c.reply('Трекер задач. Откройте приложение: создайте команду или войдите по ссылке-приглашению.', { reply_markup: kb() });
 });
-<<<<<<< HEAD
-// Создатель подтверждает выдачу суперадмина кнопкой в чате
-=======
 // Создатель команды подтверждает выдачу роли суперадмина кнопкой в чате
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
 bot.callbackQuery(/^sup:([yn]):(\d+):(\d+)$/, async c => {
   const [, a, team, id] = c.match;
   if (!owners(team).includes(c.from.id)) return c.answerCallbackQuery('Только создатель команды');
   const r = one('select * from requests where team=? and user=?', team, id);
   if (!r) return c.editMessageText('Заявка уже обработана.');
   db.prepare('delete from requests where team=? and user=?').run(team, id);
-<<<<<<< HEAD
-  if (a === 'y' && member(team, id)) {
-    db.prepare("update members set role='super' where team=? and user=? and role!='owner'").run(team, id);
-=======
   if (a === 'y') {
     db.prepare("update members set role='super' where team=? and user=?").run(team, id);
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
     tell(id, 'Вам выдана роль суперадмина.');
     tell(r.by, `Заявка подтверждена: ${nameOf(id)} теперь суперадмин.`);
   } else tell(r.by, `Заявка отклонена: ${nameOf(id)}.`);
   await c.editMessageText(a === 'y' ? 'Подтверждено ✅' : 'Отклонено ❌');
 });
-<<<<<<< HEAD
 // Новый создатель принимает передачу роли в чате
 bot.callbackQuery(/^own:([yn]):(\d+):(\d+)$/, async c => {
   const [, a, team, id] = c.match;
@@ -162,9 +134,6 @@ const limit = (name, max, windowMs, key) => (q, r, n) => {
   n();
 };
 setInterval(() => { const now = Date.now(); for (const [k, e] of hits) if (e.t < now) hits.delete(k); }, 60000).unref();
-=======
-bot.start();
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
 
 function auth(req, res, next) {
   try {
@@ -172,18 +141,13 @@ function auth(req, res, next) {
     const hash = p.get('hash'); p.delete('hash');
     const s = [...p.entries()].map(([k, v]) => k + '=' + v).sort().join('\n');
     const key = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
-<<<<<<< HEAD
     if (!hash || !safeEq(crypto.createHmac('sha256', key).update(s).digest('hex'), hash) || Date.now() / 1000 - p.get('auth_date') > 86400) throw 0;
-=======
-    if (crypto.createHmac('sha256', key).update(s).digest('hex') !== hash || Date.now() / 1000 - p.get('auth_date') > 86400) throw 0;
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
     const u = JSON.parse(p.get('user'));
     const name = [u.first_name, u.last_name].filter(Boolean).join(' ');
     saveUser(u.id, name);
     const team = Number(req.get('X-Team')) || 0;
     req.u = { id: u.id, name, team, role: member(team, u.id)?.role || null };
     next();
-<<<<<<< HEAD
   } catch { res.status(401).json({ error: 'auth' }); }
 }
 const need = min => (q, r, n) => RANK[q.u.role] >= min ? n() : r.status(403).json({ error: 'Нет прав' });
@@ -216,25 +180,6 @@ app.use('/api', limit('ip', 600, 60000, q => q.ip), auth, limit('user', 240, 600
 app.get('/api/state', (q, r) => {
   const teams = db.prepare('select t.id,t.name,m.role from members m join teams t on t.id=m.team where m.user=?').all(q.u.id);
   const out = { me: { id: q.u.id, name: q.u.name, role: q.u.role || 'none' }, teams, team: null, invite: null, users: [], depts: [], tasks: [], comments: [], pending: [], transfer: null, names: {} };
-=======
-  } catch { res.status(401).send('auth'); }
-}
-const need = min => (q, r, n) => RANK[q.u.role] >= min ? n() : r.status(403).send('role');
-
-const app = express();
-const up = multer({
-  storage: multer.diskStorage({ destination: 'data/uploads', filename: (q, f, cb) => cb(null, crypto.randomUUID() + path.extname(f.originalname)) }),
-  limits: { fileSize: 50e6 },
-});
-app.use(express.json());
-app.use(express.static('public'));
-app.use('/uploads', express.static('data/uploads'));
-app.use('/api', auth);
-
-app.get('/api/state', (q, r) => {
-  const teams = db.prepare('select t.id,t.name,m.role from members m join teams t on t.id=m.team where m.user=?').all(q.u.id);
-  const out = { me: { id: q.u.id, name: q.u.name, role: q.u.role || 'none' }, teams, team: null, invite: null, users: [], depts: [], tasks: [], comments: [], pending: [] };
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
   const t = q.u.role && one('select * from teams where id=?', q.u.team), rk = RANK[q.u.role] || 0;
   if (!t) return r.json(out);
   out.team = t.name;
@@ -243,7 +188,6 @@ app.get('/api/state', (q, r) => {
   out.users = db.prepare('select u.id,u.name,m.role from members m join users u on u.id=m.user where m.team=?').all(T).filter(u => rk >= 2 || u.role !== 'none');
   out.depts = db.prepare('select * from depts where team=?').all(T);
   out.tasks = db.prepare('select * from tasks where team=?').all(T).map(x => ({ ...x, assignees: JSON.parse(x.assignees) }));
-<<<<<<< HEAD
   const fl = Object.fromEntries(db.prepare('select id,name,type from files where team=?').all(T).map(f => [f.id, f]));
   out.comments = db.prepare('select * from comments where team=?').all(T).map(c => ({
     ...c, files: JSON.parse(c.files).map(f => fl[f.id]).filter(Boolean).map(f => ({ url: urlFor(f.id), type: f.type, name: f.name })),
@@ -259,17 +203,6 @@ app.post('/api/team', limit('team', 5, 3600000, q => q.u.id), (q, r) => {
   const name = clean(q.body.name, 60);
   if (!name) return bad(r, 'Введите название');
   if (one("select count(*) c from members where user=? and role='owner'", q.u.id).c >= 5) return bad(r, 'Можно создать не больше 5 команд');
-=======
-  out.comments = db.prepare('select * from comments where team=?').all(T).map(c => ({ ...c, files: JSON.parse(c.files) }));
-  if (rk >= 2) out.invite = `https://t.me/${BOT_NAME}?start=${t.code}`;
-  if (rk >= 3) out.pending = ids('select user from requests where team=?', T);
-  r.json(out);
-});
-
-app.post('/api/team', (q, r) => {
-  const name = String(q.body.name || '').trim().slice(0, 60);
-  if (!name) return r.status(400).send('name');
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
   const id = db.prepare('insert into teams(name,code,created) values(?,?,?)').run(name, newCode(), Date.now()).lastInsertRowid;
   db.prepare("insert into members values(?,?,'owner')").run(id, q.u.id);
   r.json({ id });
@@ -280,7 +213,6 @@ app.post('/api/invite/reset', need(3), (q, r) => {
   r.json({});
 });
 
-<<<<<<< HEAD
 // Роли: админ ставит сотрудников; суперадмин ещё и админов; суперадмина выдаёт создатель
 app.post('/api/role', need(2), (q, r) => {
   const me = q.u, T = me.team, target = Number(q.body.user), role = q.body.role, tm = member(T, target);
@@ -289,17 +221,6 @@ app.post('/api/role', need(2), (q, r) => {
   if (target === me.id || !mayManage(me.role, tr)) return r.status(403).json({ error: 'Нет прав' });
   if (me.role === 'admin' && RANK[role] >= 2) return r.status(403).json({ error: 'Нет прав' });
   if (RANK[role] >= 2 && RANK[me.role] < 3) return r.status(403).json({ error: 'Нет прав' });
-=======
-// Роли: админ ставит сотрудников; суперадмин ещё и админов; суперадмина выдаёт создатель команды
-app.post('/api/role', need(2), (q, r) => {
-  const me = q.u, T = me.team, target = Number(q.body.user), role = q.body.role, tm = member(T, target);
-  if (!tm || !(role in RANK) || role === 'owner') return r.status(400).send('bad');
-  const tr = tm.role;
-  if (target === me.id || tr === 'owner') return r.status(403).send('role');
-  if (me.role === 'admin' && (RANK[tr] >= 2 || RANK[role] >= 2)) return r.status(403).send('role');
-  if (tr === 'super' && me.role !== 'owner') return r.status(403).send('role');
-  if (RANK[role] >= 2 && RANK[me.role] < 3) return r.status(403).send('role');
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
   if (role === 'super' && me.role === 'super') {
     db.prepare('insert or replace into requests values(?,?,?,?)').run(T, target, me.id, Date.now());
     const k = new InlineKeyboard().text('Подтвердить', `sup:y:${T}:${target}`).text('Отклонить', `sup:n:${T}:${target}`);
@@ -312,7 +233,6 @@ app.post('/api/role', need(2), (q, r) => {
   r.json({});
 });
 
-<<<<<<< HEAD
 app.post('/api/member/remove', need(2), (q, r) => {
   const T = q.u.team, target = Number(q.body.user), tm = member(T, target);
   if (!tm || target === q.u.id || !mayManage(q.u.role, tm.role)) return r.status(403).json({ error: 'Нет прав' });
@@ -342,15 +262,10 @@ app.post('/api/dept', need(2), (q, r) => {
   const name = clean(q.body.name, 60);
   if (!name) return bad(r, 'Введите название');
   db.prepare('insert into depts(team,name) values(?,?)').run(q.u.team, name);
-=======
-app.post('/api/dept', need(2), (q, r) => {
-  db.prepare('insert into depts(team,name) values(?,?)').run(q.u.team, String(q.body.name).slice(0, 60));
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
   r.json({});
 });
 
 app.post('/api/task', need(1), (q, r) => {
-<<<<<<< HEAD
   const b = q.body, T = q.u.team;
   const title = clean(b.title, 200);
   if (!title) return bad(r, 'Нужно название');
@@ -364,41 +279,25 @@ app.post('/api/task', need(1), (q, r) => {
   if (b.id) {
     old = one('select * from tasks where id=? and team=?', b.id, T);
     if (!old) return r.status(404).json({ error: 'Задача не найдена' });
-=======
-  const b = q.body, T = q.u.team, as = (b.assignees || []).map(Number).filter(x => member(T, x));
-  const v = [b.dept, b.title, b.descr, b.due, b.status, b.color, b.tags, JSON.stringify(as)];
-  let old;
-  if (b.id) {
-    old = one('select * from tasks where id=? and team=?', b.id, T);
-    if (!old) return r.status(404).send('no');
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
     db.prepare('update tasks set dept=?,title=?,descr=?,due=?,status=?,color=?,tags=?,assignees=? where id=?').run(...v, b.id);
   } else {
     db.prepare('insert into tasks(dept,title,descr,due,status,color,tags,assignees,team,created) values(?,?,?,?,?,?,?,?,?,?)').run(...v, T, Date.now());
   }
   const was = JSON.parse(old?.assignees || '[]');
-<<<<<<< HEAD
   as.filter(i => i !== q.u.id && !was.includes(i)).forEach(i => tell(i, `Новая задача: ${title}${b.due ? '\nДедлайн: ' + b.due : ''}`));
-=======
-  as.filter(i => i !== q.u.id && !was.includes(i)).forEach(i => tell(i, `Новая задача: ${b.title}${b.due ? '\nДедлайн: ' + b.due : ''}`));
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
   r.json({});
 });
 
 app.delete('/api/task/:id', need(2), (q, r) => {
   if (one('select 1 from tasks where id=? and team=?', q.params.id, q.u.team)) {
-<<<<<<< HEAD
     for (const c of db.prepare('select files from comments where task=?').all(q.params.id))
       for (const f of JSON.parse(c.files)) if (f.id) { rmFile(f.id); db.prepare('delete from files where id=?').run(f.id); }
-=======
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
     db.prepare('delete from comments where task=?').run(q.params.id);
     db.prepare('delete from tasks where id=?').run(q.params.id);
   }
   r.json({});
 });
 
-<<<<<<< HEAD
 const up = multer({ dest: 'data/uploads', limits: { fileSize: 50e6, files: 1 } });
 app.post('/api/upload', need(1), limit('upload', 20, 600000, q => q.u.id), up.single('f'), (q, r) => {
   const f = q.file;
@@ -435,19 +334,6 @@ app.use((err, q, r, n) => {
   r.status(s).json({ error: s === 413 ? 'Файл слишком большой (до 50 МБ)' : s === 400 ? 'Некорректный запрос' : 'Внутренняя ошибка' });
 });
 
-=======
-app.post('/api/upload', need(1), up.single('f'), (q, r) =>
-  r.json({ url: '/uploads/' + q.file.filename, type: q.file.mimetype, name: q.file.originalname }));
-
-app.post('/api/comment', need(1), (q, r) => {
-  const b = q.body, t = one('select * from tasks where id=? and team=?', b.task, q.u.team);
-  if (!t) return r.status(404).send('no');
-  db.prepare('insert into comments(team,task,author,text,files,ts) values(?,?,?,?,?,?)').run(q.u.team, t.id, q.u.id, b.text || '', JSON.stringify(b.files || []), Date.now());
-  JSON.parse(t.assignees).filter(i => i !== q.u.id).forEach(i => tell(i, `${q.u.name} в «${t.title}»: ${(b.text || '📎 вложение').slice(0, 200)}`));
-  r.json({});
-});
-
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
 cron.schedule('0 9 * * *', () => {
   const today = day(Date.now()), lim = day(Date.now() + 864e5), by = {};
   db.prepare("select * from tasks where status!='done' and due!='' and due<=? order by due").all(lim)
@@ -455,7 +341,6 @@ cron.schedule('0 9 * * *', () => {
   for (const id in by)
     tell(id, 'Дедлайны:\n' + by[id].map(t => `• ${t.title} — ${t.due < today ? 'просрочено' : t.due === today ? 'сегодня' : 'завтра'}`).join('\n'));
 }, { timezone: TZ });
-<<<<<<< HEAD
 // Ночью удаляем загрузки, которые так и не прикрепили к комментарию
 cron.schedule('0 3 * * *', () => {
   const old = Date.now() - 864e5;
@@ -467,7 +352,4 @@ cron.schedule('0 3 * * *', () => {
 }, { timezone: TZ });
 
 process.on('unhandledRejection', e => console.error('unhandled:', e));
-=======
-
->>>>>>> 613c872e8bd127db469f18700cb443f59be34fbf
 app.listen(PORT, () => console.log('http://localhost:' + PORT));
