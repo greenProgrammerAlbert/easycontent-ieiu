@@ -1,0 +1,355 @@
+import express from 'express';
+import Database from 'better-sqlite3';
+import multer from 'multer';
+import crypto from 'crypto';
+import path from 'path';
+import fs from 'fs';
+import cron from 'node-cron';
+import { Bot, InlineKeyboard } from 'grammy';
+
+const { BOT_TOKEN, BASE_URL, PORT = 3000, TZ = 'Asia/Yekaterinburg', TEAM_QUOTA_MB = '1024', TRUST_PROXY } = process.env;
+if (!BOT_TOKEN || !BASE_URL) { console.error('Задайте BOT_TOKEN и BASE_URL (см. .env.example)'); process.exit(1); }
+const QUOTA = (Number(TEAM_QUOTA_MB) || 1024) * 1024 * 1024;
+const RANK = { none: 0, worker: 1, admin: 2, super: 3, owner: 4 };
+const RU = { none: 'нет доступа', worker: 'сотрудник', admin: 'админ', super: 'суперадмин', owner: 'создатель команды' };
+const STATUSES = ['new', 'doing', 'done'];
+const TYPES = { jpg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', pdf: 'application/pdf' };
+fs.mkdirSync('data/uploads', { recursive: true });
+
+const db = new Database('data/app.db');
+db.exec(`
+create table if not exists users(id integer primary key, name text);
+create table if not exists teams(id integer primary key autoincrement, name text, code text unique, created integer);
+create table if not exists members(team integer, user integer, role text default 'none', primary key(team,user));
+create table if not exists requests(team integer, user integer, by integer, ts integer, primary key(team,user));
+create table if not exists transfers(team integer primary key, target integer, ts integer);
+create table if not exists depts(id integer primary key autoincrement, team integer, name text);
+create table if not exists tasks(id integer primary key autoincrement, team integer, dept integer, title text, descr text default '', due text default '', status text default 'new', color text default '#999999', tags text default '', assignees text default '[]', created integer);
+create table if not exists comments(id integer primary key autoincrement, team integer, task integer, author integer, text text, files text default '[]', ts integer);
+create table if not exists files(id text primary key, team integer, owner integer, name text, type text, size integer, attached integer default 0, ts integer);`);
+
+const one = (sql, ...a) => db.prepare(sql).get(...a);
+const member = (team, user) => one('select * from members where team=? and user=?', team, user);
+const nameOf = id => one('select name from users where id=?', id)?.name || String(id);
+const teamName = id => one('select name from teams where id=?', id)?.name || '';
+const ids = (sql, ...a) => db.prepare(sql).all(...a).map(x => x.user);
+const owners = team => ids("select user from members where team=? and role='owner'", team);
+const staff = team => ids("select user from members where team=? and role in ('owner','super','admin')", team);
+const saveUser = (id, name) => db.prepare('insert into users(id,name) values(?,?) on conflict(id) do update set name=excluded.name').run(id, name);
+const day = ms => new Date(ms).toLocaleDateString('sv', { timeZone: TZ });
+const newCode = () => crypto.randomBytes(6).toString('hex');
+const clean = (v, max) => String(v ?? '').trim().slice(0, max);
+const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+const mayManage = (me, target) => target !== 'owner' && (me === 'owner' || (me === 'super' && target !== 'super') || (me === 'admin' && RANK[target] < 2));
+const rmFile = id => fs.rmSync(path.join('data/uploads', id), { force: true });
+
+// Файлы: тип определяется по содержимому, а не по имени и заявленному типу
+function sniff(b) {
+  const s = (t, o = 0) => b.subarray(o, o + t.length).equals(Buffer.from(t, 'latin1'));
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpg';
+  if (s('\x89PNG\r\n\x1a\n')) return 'png';
+  if (s('GIF87a') || s('GIF89a')) return 'gif';
+  if (s('RIFF') && s('WEBP', 8)) return 'webp';
+  if (s('%PDF-')) return 'pdf';
+  if (s('ftyp', 4)) return s('qt', 8) ? 'mov' : 'mp4';
+  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return 'webm';
+  return null;
+}
+// Ссылки на файлы подписаны и живут 30–60 минут
+const SECRET = crypto.createHash('sha256').update('files:' + BOT_TOKEN).digest();
+const sign = (id, exp) => crypto.createHmac('sha256', SECRET).update(id + '|' + exp).digest('base64url').slice(0, 32);
+const urlFor = id => { const exp = (Math.floor(Date.now() / 18e5) + 2) * 18e5; return `/f/${id}?e=${exp}&s=${sign(id, exp)}`; };
+
+const bot = new Bot(BOT_TOKEN);
+bot.catch(e => console.error('bot:', e.message));
+await bot.init();
+const BOT_NAME = bot.botInfo.username;
+const kb = () => new InlineKeyboard().webApp('Открыть задачи', BASE_URL);
+const tell = (id, t, markup = kb()) => id && bot.api.sendMessage(id, t, markup ? { reply_markup: markup } : {}).catch(() => {});
+
+function purge(team, user) {
+  db.prepare('delete from members where team=? and user=?').run(team, user);
+  db.prepare('delete from requests where team=? and user=?').run(team, user);
+  db.prepare('delete from transfers where team=? and target=?').run(team, user);
+  for (const t of db.prepare('select id,assignees from tasks where team=?').all(team)) {
+    const as = JSON.parse(t.assignees);
+    if (as.includes(user)) db.prepare('update tasks set assignees=? where id=?').run(JSON.stringify(as.filter(x => x !== user)), t.id);
+  }
+}
+
+bot.command('start', async c => {
+  saveUser(c.from.id, [c.from.first_name, c.from.last_name].filter(Boolean).join(' '));
+  const code = (c.match || '').trim();
+  if (code) {
+    const t = one('select * from teams where code=?', code);
+    if (!t) return c.reply('Ссылка недействительна или устарела. Попросите новую у руководителя.');
+    if (!member(t.id, c.from.id)) {
+      db.prepare("insert into members values(?,?,'none')").run(t.id, c.from.id);
+      staff(t.id).forEach(i => tell(i, `${nameOf(c.from.id)} присоединился по ссылке в «${t.name}». Выдайте роль во вкладке «Команда».`));
+    }
+    return c.reply(`Вы в команде «${t.name}». Если доступа ещё нет, роль выдаст администратор.`, { reply_markup: kb() });
+  }
+  await c.reply('Трекер задач. Откройте приложение: создайте команду или войдите по ссылке-приглашению.', { reply_markup: kb() });
+});
+// Создатель подтверждает выдачу суперадмина кнопкой в чате
+bot.callbackQuery(/^sup:([yn]):(\d+):(\d+)$/, async c => {
+  const [, a, team, id] = c.match;
+  if (!owners(team).includes(c.from.id)) return c.answerCallbackQuery('Только создатель команды');
+  const r = one('select * from requests where team=? and user=?', team, id);
+  if (!r) return c.editMessageText('Заявка уже обработана.');
+  db.prepare('delete from requests where team=? and user=?').run(team, id);
+  if (a === 'y' && member(team, id)) {
+    db.prepare("update members set role='super' where team=? and user=? and role!='owner'").run(team, id);
+    tell(id, 'Вам выдана роль суперадмина.');
+    tell(r.by, `Заявка подтверждена: ${nameOf(id)} теперь суперадмин.`);
+  } else tell(r.by, `Заявка отклонена: ${nameOf(id)}.`);
+  await c.editMessageText(a === 'y' ? 'Подтверждено ✅' : 'Отклонено ❌');
+});
+// Новый создатель принимает передачу роли в чате
+bot.callbackQuery(/^own:([yn]):(\d+):(\d+)$/, async c => {
+  const [, a, team, id] = c.match;
+  const tr = one('select * from transfers where team=? and target=?', team, id);
+  if (c.from.id !== Number(id) || !tr) return c.answerCallbackQuery('Запрос недействителен');
+  db.prepare('delete from transfers where team=? and target=?').run(team, id);
+  if (a === 'y') {
+    const old = owners(team);
+    db.transaction(() => {
+      db.prepare("update members set role='super' where team=? and role='owner'").run(team);
+      db.prepare("update members set role='owner' where team=? and user=?").run(team, id);
+      db.prepare('delete from requests where team=? and user=?').run(team, id);
+    })();
+    old.forEach(o => tell(o, `${nameOf(id)} принял роль создателя «${teamName(team)}». Теперь вы суперадмин.`));
+  } else owners(team).forEach(o => tell(o, `${nameOf(id)} отказался от роли создателя.`));
+  await c.editMessageText(a === 'y' ? 'Вы создатель команды ✅' : 'Отклонено ❌');
+});
+bot.start().catch(e => console.error('bot start:', e.message));
+
+const hits = new Map();
+const limit = (name, max, windowMs, key) => (q, r, n) => {
+  const k = name + ':' + key(q), now = Date.now();
+  let e = hits.get(k);
+  if (!e || e.t < now) e = { t: now + windowMs, c: 0 };
+  hits.set(k, e);
+  if (++e.c > max) return r.status(429).json({ error: 'Слишком много запросов, подождите' });
+  n();
+};
+setInterval(() => { const now = Date.now(); for (const [k, e] of hits) if (e.t < now) hits.delete(k); }, 60000).unref();
+
+function auth(req, res, next) {
+  try {
+    const p = new URLSearchParams(req.get('X-Init') || '');
+    const hash = p.get('hash'); p.delete('hash');
+    const s = [...p.entries()].map(([k, v]) => k + '=' + v).sort().join('\n');
+    const key = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
+    if (!hash || !safeEq(crypto.createHmac('sha256', key).update(s).digest('hex'), hash) || Date.now() / 1000 - p.get('auth_date') > 86400) throw 0;
+    const u = JSON.parse(p.get('user'));
+    const name = [u.first_name, u.last_name].filter(Boolean).join(' ');
+    saveUser(u.id, name);
+    const team = Number(req.get('X-Team')) || 0;
+    req.u = { id: u.id, name, team, role: member(team, u.id)?.role || null };
+    next();
+  } catch { res.status(401).json({ error: 'auth' }); }
+}
+const need = min => (q, r, n) => RANK[q.u.role] >= min ? n() : r.status(403).json({ error: 'Нет прав' });
+const bad = (r, m) => r.status(400).json({ error: m });
+
+const app = express();
+app.disable('x-powered-by');
+if (TRUST_PROXY) app.set('trust proxy', 1);
+app.use((q, r, n) => { r.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' }); n(); });
+app.use(express.json({ limit: '100kb' }));
+app.use(express.static('public'));
+
+// Отдача файлов по подписанной временной ссылке
+app.get('/f/:id', (q, r) => {
+  const { id } = q.params, exp = Number(q.query.e);
+  const f = /^[0-9a-f-]{36}\.[a-z0-9]{3,4}$/.test(id) && one('select * from files where id=?', id);
+  if (!f || !(exp > Date.now()) || !safeEq(sign(id, exp), q.query.s || '')) return r.status(404).end();
+  const media = f.type.startsWith('image/') || f.type.startsWith('video/');
+  r.set({
+    'Content-Type': f.type,
+    'Content-Disposition': (media ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(f.name),
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Cache-Control': 'private, max-age=600',
+  });
+  r.sendFile(path.resolve('data/uploads', id));
+});
+
+app.use('/api', limit('ip', 600, 60000, q => q.ip), auth, limit('user', 240, 60000, q => q.u.id));
+
+app.get('/api/state', (q, r) => {
+  const teams = db.prepare('select t.id,t.name,m.role from members m join teams t on t.id=m.team where m.user=?').all(q.u.id);
+  const out = { me: { id: q.u.id, name: q.u.name, role: q.u.role || 'none' }, teams, team: null, invite: null, users: [], depts: [], tasks: [], comments: [], pending: [], transfer: null, names: {} };
+  const t = q.u.role && one('select * from teams where id=?', q.u.team), rk = RANK[q.u.role] || 0;
+  if (!t) return r.json(out);
+  out.team = t.name;
+  if (!rk) return r.json(out);
+  const T = t.id;
+  out.users = db.prepare('select u.id,u.name,m.role from members m join users u on u.id=m.user where m.team=?').all(T).filter(u => rk >= 2 || u.role !== 'none');
+  out.depts = db.prepare('select * from depts where team=?').all(T);
+  out.tasks = db.prepare('select * from tasks where team=?').all(T).map(x => ({ ...x, assignees: JSON.parse(x.assignees) }));
+  const fl = Object.fromEntries(db.prepare('select id,name,type from files where team=?').all(T).map(f => [f.id, f]));
+  out.comments = db.prepare('select * from comments where team=?').all(T).map(c => ({
+    ...c, files: JSON.parse(c.files).map(f => fl[f.id]).filter(Boolean).map(f => ({ url: urlFor(f.id), type: f.type, name: f.name })),
+  }));
+  for (const c of out.comments) if (!out.users.some(u => u.id === c.author)) out.names[c.author] = nameOf(c.author);
+  if (rk >= 2) out.invite = `https://t.me/${BOT_NAME}?start=${t.code}`;
+  if (rk >= 3) out.pending = ids('select user from requests where team=?', T);
+  if (rk >= 4) out.transfer = one('select target from transfers where team=?', T)?.target || null;
+  r.json(out);
+});
+
+app.post('/api/team', limit('team', 5, 3600000, q => q.u.id), (q, r) => {
+  const name = clean(q.body.name, 60);
+  if (!name) return bad(r, 'Введите название');
+  if (one("select count(*) c from members where user=? and role='owner'", q.u.id).c >= 5) return bad(r, 'Можно создать не больше 5 команд');
+  const id = db.prepare('insert into teams(name,code,created) values(?,?,?)').run(name, newCode(), Date.now()).lastInsertRowid;
+  db.prepare("insert into members values(?,?,'owner')").run(id, q.u.id);
+  r.json({ id });
+});
+
+app.post('/api/invite/reset', need(3), (q, r) => {
+  db.prepare('update teams set code=? where id=?').run(newCode(), q.u.team);
+  r.json({});
+});
+
+// Роли: админ ставит сотрудников; суперадмин ещё и админов; суперадмина выдаёт создатель
+app.post('/api/role', need(2), (q, r) => {
+  const me = q.u, T = me.team, target = Number(q.body.user), role = q.body.role, tm = member(T, target);
+  if (!tm || !(role in RANK) || role === 'owner') return bad(r, 'bad');
+  const tr = tm.role;
+  if (target === me.id || !mayManage(me.role, tr)) return r.status(403).json({ error: 'Нет прав' });
+  if (me.role === 'admin' && RANK[role] >= 2) return r.status(403).json({ error: 'Нет прав' });
+  if (RANK[role] >= 2 && RANK[me.role] < 3) return r.status(403).json({ error: 'Нет прав' });
+  if (role === 'super' && me.role === 'super') {
+    db.prepare('insert or replace into requests values(?,?,?,?)').run(T, target, me.id, Date.now());
+    const k = new InlineKeyboard().text('Подтвердить', `sup:y:${T}:${target}`).text('Отклонить', `sup:n:${T}:${target}`);
+    owners(T).forEach(o => tell(o, `${me.name} просит выдать роль суперадмина: ${nameOf(target)}.`, k));
+    return r.json({ pending: true });
+  }
+  db.prepare('delete from requests where team=? and user=?').run(T, target);
+  db.prepare('update members set role=? where team=? and user=?').run(role, T, target);
+  tell(target, `Ваша роль в трекере: ${RU[role]}.`);
+  r.json({});
+});
+
+app.post('/api/member/remove', need(2), (q, r) => {
+  const T = q.u.team, target = Number(q.body.user), tm = member(T, target);
+  if (!tm || target === q.u.id || !mayManage(q.u.role, tm.role)) return r.status(403).json({ error: 'Нет прав' });
+  purge(T, target);
+  tell(target, `Вы исключены из команды «${teamName(T)}».`, null);
+  r.json({});
+});
+
+app.post('/api/leave', (q, r) => {
+  if (!q.u.role) return bad(r, 'Вы не в этой команде');
+  if (q.u.role === 'owner') return bad(r, 'Создатель сначала должен передать роль другому участнику');
+  purge(q.u.team, q.u.id);
+  r.json({});
+});
+
+// Передача роли создателя: новый создатель должен принять её в боте
+app.post('/api/owner/transfer', need(4), (q, r) => {
+  const T = q.u.team, target = Number(q.body.user), tm = member(T, target);
+  if (!tm || target === q.u.id || tm.role === 'none') return bad(r, 'Выберите участника с доступом');
+  db.prepare('insert or replace into transfers values(?,?,?)').run(T, target, Date.now());
+  const k = new InlineKeyboard().text('Принять', `own:y:${T}:${target}`).text('Отказаться', `own:n:${T}:${target}`);
+  tell(target, `${q.u.name} предлагает вам стать создателем команды «${teamName(T)}».`, k);
+  r.json({});
+});
+
+app.post('/api/dept', need(2), (q, r) => {
+  const name = clean(q.body.name, 60);
+  if (!name) return bad(r, 'Введите название');
+  db.prepare('insert into depts(team,name) values(?,?)').run(q.u.team, name);
+  r.json({});
+});
+
+app.post('/api/task', need(1), (q, r) => {
+  const b = q.body, T = q.u.team;
+  const title = clean(b.title, 200);
+  if (!title) return bad(r, 'Нужно название');
+  if (!STATUSES.includes(b.status)) return bad(r, 'Неверный статус');
+  if (b.due && !/^\d{4}-\d{2}-\d{2}$/.test(b.due)) return bad(r, 'Неверная дата');
+  if (!one('select 1 from depts where id=? and team=?', b.dept, T)) return bad(r, 'Неверный отдел');
+  const color = /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#999999';
+  const as = [...new Set((Array.isArray(b.assignees) ? b.assignees : []).slice(0, 30).map(Number))].filter(x => member(T, x));
+  const v = [b.dept, title, clean(b.descr, 5000), b.due || '', b.status, color, clean(b.tags, 200), JSON.stringify(as)];
+  let old;
+  if (b.id) {
+    old = one('select * from tasks where id=? and team=?', b.id, T);
+    if (!old) return r.status(404).json({ error: 'Задача не найдена' });
+    db.prepare('update tasks set dept=?,title=?,descr=?,due=?,status=?,color=?,tags=?,assignees=? where id=?').run(...v, b.id);
+  } else {
+    db.prepare('insert into tasks(dept,title,descr,due,status,color,tags,assignees,team,created) values(?,?,?,?,?,?,?,?,?,?)').run(...v, T, Date.now());
+  }
+  const was = JSON.parse(old?.assignees || '[]');
+  as.filter(i => i !== q.u.id && !was.includes(i)).forEach(i => tell(i, `Новая задача: ${title}${b.due ? '\nДедлайн: ' + b.due : ''}`));
+  r.json({});
+});
+
+app.delete('/api/task/:id', need(2), (q, r) => {
+  if (one('select 1 from tasks where id=? and team=?', q.params.id, q.u.team)) {
+    for (const c of db.prepare('select files from comments where task=?').all(q.params.id))
+      for (const f of JSON.parse(c.files)) if (f.id) { rmFile(f.id); db.prepare('delete from files where id=?').run(f.id); }
+    db.prepare('delete from comments where task=?').run(q.params.id);
+    db.prepare('delete from tasks where id=?').run(q.params.id);
+  }
+  r.json({});
+});
+
+const up = multer({ dest: 'data/uploads', limits: { fileSize: 50e6, files: 1 } });
+app.post('/api/upload', need(1), limit('upload', 20, 600000, q => q.u.id), up.single('f'), (q, r) => {
+  const f = q.file;
+  if (!f) return bad(r, 'Нет файла');
+  const fail = (s, m) => { fs.rmSync(f.path, { force: true }); return r.status(s).json({ error: m }); };
+  const fd = fs.openSync(f.path, 'r'), head = Buffer.alloc(16);
+  fs.readSync(fd, head, 0, 16, 0); fs.closeSync(fd);
+  const ext = sniff(head);
+  if (!ext) return fail(415, 'Допустимы фото, видео (mp4, mov, webm) и PDF');
+  if (one('select coalesce(sum(size),0) s from files where team=?', q.u.team).s + f.size > QUOTA) return fail(413, 'Хранилище команды заполнено');
+  const id = crypto.randomUUID() + '.' + ext, type = TYPES[ext];
+  fs.renameSync(f.path, path.join('data/uploads', id));
+  const name = clean(Buffer.from(f.originalname, 'latin1').toString('utf8'), 120) || 'файл.' + ext;
+  db.prepare('insert into files(id,team,owner,name,type,size,ts) values(?,?,?,?,?,?,?)').run(id, q.u.team, q.u.id, name, type, f.size, Date.now());
+  r.json({ id, name, type });
+});
+
+app.post('/api/comment', need(1), (q, r) => {
+  const b = q.body, T = q.u.team, t = one('select * from tasks where id=? and team=?', b.task, T);
+  if (!t) return r.status(404).json({ error: 'Задача не найдена' });
+  const text = clean(b.text, 5000), fids = (Array.isArray(b.files) ? b.files : []).slice(0, 10).map(String);
+  if (!text && !fids.length) return bad(r, 'Пустой комментарий');
+  for (const id of fids) if (!one('select 1 from files where id=? and team=? and owner=? and attached=0', id, T, q.u.id)) return bad(r, 'Файл не найден');
+  db.prepare('insert into comments(team,task,author,text,files,ts) values(?,?,?,?,?,?)').run(T, t.id, q.u.id, text, JSON.stringify(fids.map(id => ({ id }))), Date.now());
+  for (const id of fids) db.prepare('update files set attached=1 where id=?').run(id);
+  JSON.parse(t.assignees).filter(i => i !== q.u.id).forEach(i => tell(i, `${q.u.name} в «${t.title}»: ${(text || '📎 вложение').slice(0, 200)}`));
+  r.json({});
+});
+
+app.use((err, q, r, n) => {
+  if (r.headersSent) return n(err);
+  const s = err.code === 'LIMIT_FILE_SIZE' ? 413 : err.type === 'entity.parse.failed' ? 400 : 500;
+  if (s === 500) console.error(err);
+  r.status(s).json({ error: s === 413 ? 'Файл слишком большой (до 50 МБ)' : s === 400 ? 'Некорректный запрос' : 'Внутренняя ошибка' });
+});
+
+cron.schedule('0 9 * * *', () => {
+  const today = day(Date.now()), lim = day(Date.now() + 864e5), by = {};
+  db.prepare("select * from tasks where status!='done' and due!='' and due<=? order by due").all(lim)
+    .forEach(t => JSON.parse(t.assignees).forEach(id => (by[id] ??= []).push(t)));
+  for (const id in by)
+    tell(id, 'Дедлайны:\n' + by[id].map(t => `• ${t.title} — ${t.due < today ? 'просрочено' : t.due === today ? 'сегодня' : 'завтра'}`).join('\n'));
+}, { timezone: TZ });
+// Ночью удаляем загрузки, которые так и не прикрепили к комментарию
+cron.schedule('0 3 * * *', () => {
+  const old = Date.now() - 864e5;
+  for (const f of db.prepare('select id from files where attached=0 and ts<?').all(old)) { rmFile(f.id); db.prepare('delete from files where id=?').run(f.id); }
+  for (const n of fs.readdirSync('data/uploads')) {
+    const p = path.join('data/uploads', n);
+    if (!one('select 1 from files where id=?', n) && fs.statSync(p).mtimeMs < old) fs.rmSync(p, { force: true });
+  }
+}, { timezone: TZ });
+
+process.on('unhandledRejection', e => console.error('unhandled:', e));
+app.listen(PORT, () => console.log('http://localhost:' + PORT));
