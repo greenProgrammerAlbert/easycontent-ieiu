@@ -1,21 +1,33 @@
 name: backup
 on:
   schedule:
-    - cron: '45 3 * * *'   # 03:45 UTC ежедневно; сервер к этому моменту живёт в своём TZ
+    - cron: '45 3 * * *'   # 03:45 UTC ежедневно
   workflow_dispatch:       # ручной запуск из вкладки Actions
 
 jobs:
   backup:
     runs-on: ubuntu-latest
+    env:
+      BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+      BACKUP_URL: ${{ secrets.BACKUP_URL }}
+      BACKUP_PAT: ${{ secrets.BACKUP_PAT }}
+      BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
     steps:
+      - name: Проверить, что репозиторий бэкапов приватный
+        run: |
+          set -euo pipefail
+          priv=$(curl -fsSL -H "Authorization: Bearer $BACKUP_PAT" "https://api.github.com/repos/$BACKUP_REPO" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("private"))')
+          [ "$priv" = "True" ] || { echo "BACKUP_REPO не приватный: останавливаюсь"; exit 1; }
       - name: Скачать бэкап с сервера
         run: |
-          curl -fsSL -H "x-backup-token: ${{ secrets.BACKUP_TOKEN }}" \
-            "${{ secrets.BACKUP_URL }}/admin/backup" -o backup.tar.gz
+          set -euo pipefail
+          curl -fsSL -H "x-backup-token: $BACKUP_TOKEN" "$BACKUP_URL/admin/backup" -o backup.tar.gz
           tar tzf backup.tar.gz >/dev/null
+          [ "$(stat -c%s backup.tar.gz)" -lt 94371840 ] || { echo "Архив больше 90 МБ: GitHub не примет файлы от 100 МБ"; exit 1; }
       - name: Сохранить в приватный репозиторий
         run: |
-          git clone --depth 1 https://x-access-token:${{ secrets.BACKUP_PAT }}@github.com/${{ secrets.BACKUP_REPO }}.git repo
+          set -euo pipefail
+          git clone --depth 1 "https://x-access-token:${BACKUP_PAT}@github.com/${BACKUP_REPO}.git" repo
           cd repo
           mkdir -p archive
           mv ../backup.tar.gz "archive/easycontent-$(date +%F).tar.gz"
@@ -24,4 +36,3 @@ jobs:
           git add archive
           git commit -m "backup $(date -Is)" || echo "нет изменений"
           git push
-          

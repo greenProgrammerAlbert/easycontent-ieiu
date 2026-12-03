@@ -34,7 +34,7 @@ table{width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px}td,t
 .chk{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--tx);margin:3px 0}.chk input{width:auto}
 </style></head><body>
 <header><select id="teamSel" hidden style="width:auto;max-width:38%"></select><div class="tabs" id="tabs"></div><button id="addDept" hidden>+ Отдел</button><button id="newTask" class="on">+ Задача</button></header>
-<div id="rem" hidden></div><div id="msg" hidden></div><div id="board"></div><dialog id="dlg"></dialog>
+<div id="rem" hidden></div><div id="msg" hidden></div><div id="flt" class="tabs" style="padding:0 12px 8px"></div><div id="board"></div><dialog id="dlg"></dialog>
 <script>
 const tg=Telegram.WebApp;tg.ready();tg.expand();
 const COLORS=["#999999","#e5484d","#f5a524","#30a46c","#2f6fed","#8e4ec6"],STATUS=[["new","Новые"],["doing","В работе"],["done","Готово"]];
@@ -46,8 +46,13 @@ async function api(m,p,b){const f=b instanceof FormData;const r=await fetch("/ap
 const rk=()=>RANK[S.me.role]||0,team=()=>S.users.filter(u=>RANK[u.role]>=1),nm=id=>(S.users.find(u=>u.id==id)||{}).name||(S.names||{})[id]||"—",fmt=d=>d.split("-").reverse().join(".");
 const say=m=>{const t=h("div",{style:"position:fixed;left:12px;right:12px;bottom:16px;background:#222;color:#fff;padding:10px;border-radius:8px;z-index:99"},m);(document.querySelector("dialog[open]")||document.body).append(t);setTimeout(()=>t.remove(),4000)};
 const load=async()=>{try{S=await api("GET","state");if(S.teams.length&&!S.teams.find(t=>String(t.id)===tid)){setTeam(S.teams[0].id);S=await api("GET","state")}render()}catch(e){$("#msg").hidden=false;$("#msg").textContent="Откройте приложение через бота в Telegram."}};
-function dueInfo(t){if(!t.due||t.status==="done")return null;const d=Math.floor((new Date(t.due+"T23:59:59")-Date.now())/864e5);return d<0?["Просрочено",1]:d===0?["Сегодня",1]:d===1?["Завтра",0]:null}
-function welcome(){$("#tabs").replaceChildren();$("#addDept").hidden=$("#newTask").hidden=true;$("#rem").hidden=true;$("#msg").hidden=true;
+function dueInfo(t){if(!t.due||t.status==="done"||t.status==="archived")return null;const d=Math.floor((new Date(t.due+"T23:59:59")-Date.now())/864e5);return d<0?["Просрочено",1]:d===0?["Сегодня",1]:d===1?["Завтра",0]:null}
+let flt="all";
+const keep=t=>flt==="mine"?t.assignees.includes(S.me.id):flt==="late"?!!(dueInfo(t)&&dueInfo(t)[0]==="Просрочено"):true;
+function fltBar(){const f=$("#flt");if(view!=="dept"&&view!=="plan"){f.replaceChildren();return}f.replaceChildren(...[["all","Все"],["mine","Мои"],["late","Просроченные"]].map(([k,l])=>h("button",{class:flt===k?"on":"",onclick:()=>{flt=k;render()}},l)))}
+function leaveBtn(){if(S.me.role==="owner")return[];return[h("button",{style:"margin:24px 0",onclick:async e=>{if(e.target.dataset.s!=="1"){e.target.dataset.s="1";e.target.textContent="Точно выйти из команды?";return}try{await api("POST","leave",{});setTeam("");await load()}catch(x){say(x.message||"Не удалось")}}},"Выйти из команды")]}
+function archView(){const ts=S.tasks.filter(t=>t.status==="archived").sort((a,b)=>(b.created||0)-(a.created||0));return[h("div",{class:"page"},h("div",{class:"gh"},"Архив: задачи скрыты с доски. Откройте задачу, чтобы вернуть её"+(rk()>=2?" или удалить навсегда.":".")),...(ts.length?ts.map(t=>card(t,1)):[h("div",{class:"gh"},"Архив пуст")]))]}
+function welcome(){$("#flt").replaceChildren();$("#tabs").replaceChildren();$("#addDept").hidden=$("#newTask").hidden=true;$("#rem").hidden=true;$("#msg").hidden=true;
  const i=h("input",{placeholder:"Название команды, например «Медиа института»"});
  $("#board").replaceChildren(h("div",{class:"page"},h("div",{style:"font-size:22px;font-weight:700;margin:8px 0"},"Добро пожаловать"),h("div",{class:"gh"},"Создайте новую команду: вы станете её создателем и сможете приглашать людей по ссылке. Если вас пригласили, откройте бота по ссылке от руководителя."),i,h("button",{class:"on",style:"margin-top:10px",onclick:()=>mk(i.value)},"Создать команду")))}
 async function mk(n){if(!n.trim())return;try{const x=await api("POST","team",{name:n.trim()});setTeam(x.id);cur=null;view="dept";await load()}catch(e){say("Не удалось создать команду")}}
@@ -60,19 +65,19 @@ function render(){
  sel.onchange=()=>{if(sel.value==="new"){sel.value=tid;newTeam()}else{setTeam(sel.value);cur=null;view="dept";load()}};
  if(!S.teams.length){welcome();return}
  const r=rk(),b=$("#board");$("#msg").hidden=r>0;
- if(!r){$("#msg").textContent="Доступ ещё не выдан. Попросите администратора назначить вам роль.";b.replaceChildren();$("#tabs").replaceChildren();$("#addDept").hidden=$("#newTask").hidden=true;$("#rem").hidden=true;return}
+ if(!r){$("#msg").textContent="Доступ ещё не выдан. Попросите администратора назначить вам роль.";b.replaceChildren(h("div",{class:"page"},...leaveBtn()));$("#flt").replaceChildren();$("#tabs").replaceChildren();$("#addDept").hidden=$("#newTask").hidden=true;$("#rem").hidden=true;return}
  $("#newTask").hidden=false;$("#addDept").hidden=r<2;
  if(!S.depts.find(d=>d.id===cur))cur=S.depts[0]&&S.depts[0].id;
  const tab=(l,v,on)=>h("button",{class:on?"on":"",onclick:on=>{view=v;render()}},l);
- $("#tabs").replaceChildren(...S.depts.map(d=>h("button",{class:view==="dept"&&d.id===cur?"on":"",onclick:()=>{view="dept";cur=d.id;render()}},d.name)),tab("Контент-план","plan",view==="plan"),...(r>=2?[tab("Обзор","over",view==="over"),tab("Команда","team",view==="team")]:[]));
+ $("#tabs").replaceChildren(...S.depts.map(d=>h("button",{class:view==="dept"&&d.id===cur?"on":"",onclick:()=>{view="dept";cur=d.id;render()}},d.name)),tab("Контент-план","plan",view==="plan"),tab("Архив","arch",view==="arch"),...(r>=2?[tab("Обзор","over",view==="over"),tab("Команда","team",view==="team")]:[]));
  const mine=S.tasks.filter(t=>t.assignees.includes(S.me.id)&&dueInfo(t));$("#rem").hidden=!mine.length;$("#rem").textContent=mine.map(t=>t.title+" ("+dueInfo(t)[0].toLowerCase()+")").join("; ");
  if(view==="dept"&&!S.depts.length){$("#msg").hidden=false;$("#msg").textContent=r>=2?"Добавьте первый отдел: «+ Отдел».":"Отделов пока нет — их создаёт администратор.";b.replaceChildren();return}
- b.replaceChildren(...({dept:boardView,plan:planView,over:overView,team:teamView}[view]()))}
-function boardView(){const ts=S.tasks.filter(t=>t.dept===cur);return STATUS.map(([s,l])=>{const list=ts.filter(t=>t.status===s).sort((a,b)=>(a.due||"9")>(b.due||"9")?1:-1);return h("div",{class:"col"},h("h2",{},h("span",{},l),h("span",{},String(list.length))),...list.map(t=>card(t)))})}
-function planView(){const ts=[...S.tasks].sort((a,b)=>(a.due||"9")>(b.due||"9")?1:-1),out=[];let last;for(const t of ts){const k=t.due||"";if(k!==last){out.push(h("div",{class:"gh"},k?fmt(k):"Без срока"));last=k}out.push(card(t,1))}return[h("div",{class:"page"},...(out.length?out:[h("div",{class:"gh"},"Задач пока нет")]))]}
+ fltBar();b.replaceChildren(...({dept:boardView,plan:planView,over:overView,team:teamView,arch:archView}[view]()))}
+function boardView(){const ts=S.tasks.filter(t=>t.dept===cur&&keep(t));return STATUS.map(([s,l])=>{const list=ts.filter(t=>t.status===s).sort((a,b)=>(a.due||"9")>(b.due||"9")?1:-1);return h("div",{class:"col"},h("h2",{},h("span",{},l),h("span",{},String(list.length))),...list.map(t=>card(t)))})}
+function planView(){const ts=S.tasks.filter(t=>t.status!=="archived"&&keep(t)).sort((a,b)=>(a.due||"9")>(b.due||"9")?1:-1),out=[];let last;for(const t of ts){const k=t.due||"";if(k!==last){out.push(h("div",{class:"gh"},k?fmt(k):"Без срока"));last=k}out.push(card(t,1))}return[h("div",{class:"page"},...(out.length?out:[h("div",{class:"gh"},"Задач пока нет")]),...leaveBtn())]}
 function tbl(head,rows){return h("table",{},h("tr",{},...head.map(x=>h("th",{},x))),...rows.map(r=>h("tr",{},...r.map(x=>h("td",{},String(x))))))}
-function overView(){const open=t=>t.status!=="done",late=t=>{const i=dueInfo(t);return i&&i[0]==="Просрочено"};
- const dr=S.depts.map(d=>{const ts=S.tasks.filter(t=>t.dept===d.id);return[d.name,ts.filter(open).length,ts.filter(late).length,ts.length-ts.filter(open).length]});
+function overView(){const open=t=>t.status!=="done"&&t.status!=="archived",late=t=>{const i=dueInfo(t);return i&&i[0]==="Просрочено"};
+ const dr=S.depts.map(d=>{const ts=S.tasks.filter(t=>t.dept===d.id&&t.status!=="archived");return[d.name,ts.filter(open).length,ts.filter(late).length,ts.filter(t=>t.status==="done").length]});
  const pr=team().map(u=>{const ts=S.tasks.filter(t=>t.assignees.includes(u.id));return[u.name,ts.filter(open).length,ts.filter(late).length]});
  return[h("div",{class:"page"},h("div",{class:"gh"},"По отделам"),tbl(["Отдел","Открыто","Просрочено","Готово"],dr),h("div",{class:"gh"},"По людям"),tbl(["Сотрудник","Открыто","Просрочено"],pr))]}
 function teamView(){const me=S.me,mr=rk(),tr=S.transfer;
@@ -87,14 +92,15 @@ function teamView(){const me=S.me,mr=rk(),tr=S.transfer;
    row.append(s,h("button",{onclick:sure("Точно?",async()=>{await api("POST","member/remove",{user:u.id});await load()})},"Исключить"))}
   return row}),...(me.role!=="owner"?[h("button",{style:"margin-top:16px",onclick:sure("Точно выйти из команды?",async()=>{await api("POST","leave",{});setTeam("");await load()})},"Выйти из команды")]:[]))]}
 function card(t,showDept){const di=dueInfo(t),n=S.comments.filter(c=>c.task===t.id).length,d=S.depts.find(x=>x.id===t.dept);
- const c=h("div",{class:"task",onclick:()=>edit(t)},h("div",{},t.title),h("div",{class:"meta"},showDept&&d?h("span",{},d.name+" · "+STATUS.find(x=>x[0]===t.status)[1]):"",t.due?h("span",{class:di&&di[1]?"late":""},"📅 "+fmt(t.due)+(di?" · "+di[0]:"")):"",t.assignees.length?h("span",{},"👤 "+t.assignees.map(nm).join(", ")):"",n?h("span",{},"💬 "+n):"",...(t.tags||"").split(",").map(x=>x.trim()).filter(Boolean).map(x=>h("span",{class:"tag"},x))));
+ const c=h("div",{class:"task",onclick:()=>edit(t)},h("div",{},t.title),h("div",{class:"meta"},showDept&&d?h("span",{},d.name+" · "+(STATUS.find(x=>x[0]===t.status)||["","Архив"])[1]):"",t.due?h("span",{class:di&&di[1]?"late":""},"📅 "+fmt(t.due)+(di?" · "+di[0]:"")):"",t.assignees.length?h("span",{},"👤 "+t.assignees.map(nm).join(", ")):"",n?h("span",{},"💬 "+n):"",...(t.tags||"").split(",").map(x=>x.trim()).filter(Boolean).map(x=>h("span",{class:"tag"},x))));
  c.style.setProperty("--c",t.color);return c}
 function linkify(s){return String(s||"").split(/(https:\/\/[^\s]+)/g).map((p,i)=>i%2?h("a",{href:p,target:"_blank",rel:"noopener"},p):p)}
 function media(f){const u=f.url||"",ty=f.type||"";if(!u.startsWith("/f/"))return"";return ty.startsWith("image")?h("img",{src:u,loading:"lazy"}):ty.startsWith("video")?h("video",{src:u,controls:"",preload:"metadata"}):h("a",{href:u,target:"_blank"},"📎 "+(f.name||"файл"))}
 function edit(t){
  const isNew=!t.id;t=Object.assign({status:"new",color:COLORS[0],dept:cur,assignees:[],tags:"",due:"",descr:""},t);const d=$("#dlg");
- const f={title:h("input",{placeholder:"Название"}),descr:h("textarea",{rows:3,placeholder:"Описание"}),due:h("input",{type:"date"}),tags:h("input",{placeholder:"Метки через запятую"}),status:h("select",{},...STATUS.map(([v,l])=>h("option",{value:v},l)))};
+ const f={title:h("input",{placeholder:"Название"}),descr:h("textarea",{rows:3,placeholder:"Описание"}),due:h("input",{type:"date"}),tags:h("input",{placeholder:"Метки через запятую"}),status:h("select",{},...[...STATUS,...(t.status==="archived"?[["archived","Архив"]]:[])].map(([v,l])=>h("option",{value:v},l)))};
  f.title.value=t.title||"";f.descr.value=t.descr;f.due.value=t.due;f.tags.value=t.tags;f.status.value=t.status;let col=t.color;const sel=new Set(t.assignees);
+ const pl=st=>({id:t.id,dept:t.dept,title:f.title.value.trim(),descr:f.descr.value,due:f.due.value,status:st||f.status.value,color:col,tags:f.tags.value,assignees:[...sel]});
  const ppl=h("div",{},...team().map(u=>{const c=h("input",{type:"checkbox"});c.checked=sel.has(u.id);c.onchange=()=>c.checked?sel.add(u.id):sel.delete(u.id);return h("label",{class:"chk"},c,u.name)}));
  const sw=h("div",{class:"sw"},...COLORS.map(c=>{const i=h("i",{class:c===col?"on":"",onclick:()=>{col=c;sw.querySelectorAll("i").forEach(x=>x.classList.toggle("on",x===i))}});i.style.background=c;return i}));
  const cm=h("div"),drawC=()=>cm.replaceChildren(...S.comments.filter(c=>c.task===t.id).sort((a,b)=>a.ts-b.ts).map(c=>h("div",{class:"cm"},h("b",{},nm(c.author)+" · "+new Date(c.ts).toLocaleString("ru")),h("div",{},linkify(c.text)),...c.files.map(media))));
@@ -106,9 +112,10 @@ function edit(t){
   h("label",{},"Ответственные"),ppl,h("label",{},"Метки"),f.tags,h("label",{},"Цвет"),sw,
   ...(isNew?[]:[h("label",{},"Комментарии"),cm,h("div",{class:"row",style:"margin-top:6px"},ci,send),fi]),
   h("div",{class:"row",style:"margin-top:12px"},
-   h("button",{class:"on",onclick:async()=>{if(!f.title.value.trim())return;try{await api("POST","task",{id:t.id,dept:t.dept,title:f.title.value.trim(),descr:f.descr.value,due:f.due.value,status:f.status.value,color:col,tags:f.tags.value,assignees:[...sel]});d.close();load()}catch(e){say(e.message||"Не удалось сохранить")}}},"Сохранить"),
+   h("button",{class:"on",onclick:async()=>{if(!f.title.value.trim())return;try{await api("POST","task",pl());d.close();load()}catch(e){say(e.message||"Не удалось сохранить")}}},"Сохранить"),
    h("button",{onclick:()=>d.close()},"Закрыть"),
-   ...(!isNew&&rk()>=2?[h("button",{onclick:async e=>{if(e.target.dataset.s!=="1"){e.target.dataset.s="1";e.target.textContent="Точно удалить?";return}await api("DELETE","task/"+t.id);d.close();load()}},"Удалить")]:[])));
+   ...(!isNew?[h("button",{onclick:async()=>{try{await api("POST","task",pl(t.status==="archived"?"done":"archived"));d.close();load()}catch(e){say(e.message||"Не удалось")}}},t.status==="archived"?"Вернуть":"В архив")]:[]),
+   ...(!isNew&&rk()>=2&&t.status==="archived"?[h("button",{onclick:async e=>{if(e.target.dataset.s!=="1"){e.target.dataset.s="1";e.target.textContent="Точно удалить?";return}await api("DELETE","task/"+t.id);d.close();load()}},"Удалить")]:[])));
  if(!isNew)drawC();d.showModal()}
 $("#newTask").onclick=()=>cur?edit({dept:cur}):say("Сначала нужен отдел.");
 $("#addDept").onclick=()=>{const d=$("#dlg"),i=h("input",{placeholder:"Название отдела"});d.replaceChildren(h("label",{},"Новый отдел"),i,h("div",{class:"row",style:"margin-top:12px"},h("button",{class:"on",onclick:async()=>{if(!i.value.trim())return;try{await api("POST","dept",{name:i.value.trim()});d.close();load()}catch(e){say("Нет прав")}}},"Создать"),h("button",{onclick:()=>d.close()},"Отмена")));d.showModal()};

@@ -7,13 +7,14 @@ import fs from 'fs';
 import cron from 'node-cron';
 import { Bot, InlineKeyboard } from 'grammy';
 
-const { BOT_TOKEN, BASE_URL, PORT = 3000, TZ = 'Asia/Yekaterinburg', TEAM_QUOTA_MB = '1024', TRUST_PROXY, BACKUP_TOKEN } = process.env;
+const { BOT_TOKEN, BASE_URL, PORT = 3000, TZ = 'Asia/Yekaterinburg', TEAM_QUOTA_MB = '1024', TRUST_PROXY, BACKUP_TOKEN, RESTORE_ENABLED, RESTORE_MAX_MB } = process.env;
 if (!BOT_TOKEN || !BASE_URL) { console.error('Задайте BOT_TOKEN и BASE_URL (см. .env.example)'); process.exit(1); }
-if (!BACKUP_TOKEN) { console.error('Задайте BACKUP_TOKEN (см. .env.example)'); process.exit(1); }
+if (BACKUP_TOKEN && BACKUP_TOKEN.length < 32) { console.error('BACKUP_TOKEN должен быть не короче 32 символов (например: openssl rand -hex 32)'); process.exit(1); }
+if (RESTORE_ENABLED === '1' && !BACKUP_TOKEN) { console.error('RESTORE_ENABLED=1 требует BACKUP_TOKEN'); process.exit(1); }
 const QUOTA = (Number(TEAM_QUOTA_MB) || 1024) * 1024 * 1024;
 const RANK = { none: 0, worker: 1, admin: 2, super: 3, owner: 4 };
 const RU = { none: 'нет доступа', worker: 'сотрудник', admin: 'админ', super: 'суперадмин', owner: 'создатель команды' };
-const STATUSES = ['new', 'doing', 'done'];
+const STATUSES = ['new', 'doing', 'done', 'archived'];
 const TYPES = { jpg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', pdf: 'application/pdf' };
 fs.mkdirSync('data/uploads', { recursive: true });
 
@@ -158,8 +159,11 @@ const app = express();
 app.disable('x-powered-by');
 if (TRUST_PROXY) app.set('trust proxy', 1);
 // --- Бэкап и восстановление (диск Render эфемерный, данные не переживают перезапуск) ---
-const backupAuth = (q, r, n) =>
-  BACKUP_TOKEN && safeEq(q.get('x-backup-token') || '', BACKUP_TOKEN) ? n() : r.status(401).json({ error: 'auth' });
+// Без BACKUP_TOKEN служебные адреса отключены (404); с токеном: не более 10 попыток в минуту с одного IP
+const backupAuth = [
+  limit('admin', 10, 60000, q => q.ip),
+  (q, r, n) => (!BACKUP_TOKEN ? r.status(404).end() : safeEq(q.get('x-backup-token') || '', BACKUP_TOKEN) ? n() : r.status(401).json({ error: 'auth' })),
+];
 
 // Горячий бэкап: копия базы через backup API + архив uploads, отдаётся tar.gz
 app.get('/admin/backup', backupAuth, async (q, r) => {
@@ -187,33 +191,56 @@ app.get('/admin/backup', backupAuth, async (q, r) => {
   }
 });
 
-// Восстановление: принимает tar.gz от /admin/backup, проверяет базу, заменяет данные и перезапускает процесс
-app.put('/admin/restore', backupAuth, express.raw({ type: 'application/gzip', limit: '2gb' }), async (q, r) => {
-  const stage = path.join('data', '.restore-' + crypto.randomUUID());
+// Восстановление: выключено по умолчанию (RESTORE_ENABLED=1). Архив пишется потоком на диск с ограничением размера.
+app.put('/admin/restore', backupAuth, (q, r, n) => (RESTORE_ENABLED === '1' ? n() : r.status(404).end()), async (q, r) => {
+  const cap = (Number(RESTORE_MAX_MB) || 500) * 1024 * 1024;
+  if (Number(q.get('content-length')) > cap) return r.status(413).json({ error: 'архив слишком большой' });
+  const stage = path.join('data', '.restore-' + crypto.randomUUID()), file = path.join(stage, 'b.tar.gz');
   fs.mkdirSync(stage, { recursive: true });
+  let swapped = false;
   try {
-    fs.writeFileSync(path.join(stage, 'b.tar.gz'), q.body);
+    let size = 0;
+    await new Promise((res, rej) => {
+      const out = fs.createWriteStream(file);
+      q.on('data', c => { size += c.length; if (size > cap) { rej(new Error('архив слишком большой')); q.destroy(); out.destroy(); } });
+      q.on('error', rej); out.on('error', rej); out.on('finish', res);
+      q.pipe(out);
+    });
     const { execFile } = await import('node:child_process');
-    await new Promise((res, rej) => execFile('tar', ['xzf', path.join(stage, 'b.tar.gz'), '-C', stage], e => (e ? rej(e) : res())));
+    const tar = args => new Promise((res, rej) => execFile('tar', args, { maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? rej(e) : res(out))));
+    const list = await tar(['tzvf', file]);
+    if (list.split('\n').some(l => /^[lh]/.test(l) || /(^|[\s/])\.\.(\/|$)/.test(l))) throw new Error('архив содержит ссылки или недопустимые пути');
+    await tar(['xzf', file, '-C', stage, '--no-same-owner']);
     const dir = fs.readdirSync(stage).find(d => d.startsWith('.backup-'));
-    if (!dir) throw new Error('архив не содержит каталог бэкапа');
-    // Проверяем, что база целая и это наша схема
+    if (!dir || !fs.existsSync(path.join(stage, 'uploads'))) throw new Error('архив не содержит каталог бэкапа');
     const check = new Database(path.join(stage, dir, 'app.db'), { readonly: true, fileMustExist: true });
     const ok = check.pragma('integrity_check')[0]?.integrity_check === 'ok'
       && !!check.prepare("select 1 from sqlite_master where type='table' and name='tasks'").get();
     check.close();
     if (!ok) throw new Error('база повреждена или чужая');
-    // Заменяем данные
+    // Старые данные не удаляем, а откладываем в *.prev-<время>; после проверки их можно удалить вручную
+    const ts = Date.now();
     db.close();
-    fs.rmSync('data/uploads', { recursive: true, force: true });
-    fs.copyFileSync(path.join(stage, dir, 'app.db'), 'data/app.db');
-    fs.cpSync(path.join(stage, 'uploads'), 'data/uploads', { recursive: true });
+    swapped = true;
+    const keep = n => { if (fs.existsSync(n)) fs.renameSync(n, n + '.prev-' + ts); };
+    try {
+      keep('data/app.db'); keep('data/uploads');
+      for (const x of ['-wal', '-shm', '-journal']) fs.rmSync('data/app.db' + x, { force: true });
+      fs.copyFileSync(path.join(stage, dir, 'app.db'), 'data/app.db');
+      fs.cpSync(path.join(stage, 'uploads'), 'data/uploads', { recursive: true });
+    } catch (e) {
+      fs.rmSync('data/app.db', { force: true }); fs.rmSync('data/uploads', { recursive: true, force: true });
+      if (fs.existsSync('data/app.db.prev-' + ts)) fs.renameSync('data/app.db.prev-' + ts, 'data/app.db');
+      if (fs.existsSync('data/uploads.prev-' + ts)) fs.renameSync('data/uploads.prev-' + ts, 'data/uploads');
+      throw e;
+    }
     console.log('restore: данные восстановлены, перезапуск');
     r.json({ ok: true });
     setTimeout(() => shutdown('restore'), 500); // Render поднимет процесс заново
   } catch (e) {
     console.error('restore:', e.message);
     if (!r.headersSent) r.status(400).json({ error: 'restore failed: ' + e.message });
+    if (swapped) setTimeout(() => shutdown('restore-failed'), 500);
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
   }
@@ -331,7 +358,7 @@ app.post('/api/task', need(1), (q, r) => {
   const b = q.body, T = q.u.team;
   const title = clean(b.title, 200);
   if (!title) return bad(r, 'Нужно название');
-  if (!STATUSES.includes(b.status)) return bad(r, 'Неверный статус');
+  if (!STATUSES.includes(b.status) || (!b.id && b.status === 'archived')) return bad(r, 'Неверный статус');
   if (b.due && !/^\d{4}-\d{2}-\d{2}$/.test(b.due)) return bad(r, 'Неверная дата');
   if (!one('select 1 from depts where id=? and team=?', b.dept, T)) return bad(r, 'Неверный отдел');
   const color = /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#999999';
@@ -345,13 +372,17 @@ app.post('/api/task', need(1), (q, r) => {
   } else {
     db.prepare('insert into tasks(dept,title,descr,due,status,color,tags,assignees,team,created) values(?,?,?,?,?,?,?,?,?,?)').run(...v, T, Date.now());
   }
+  if (old && old.status !== 'done' && b.status === 'done')
+    as.filter(i => i !== q.u.id).forEach(i => tell(i, `Задача «${title}» закрыта (${q.u.name}).`));
   const was = JSON.parse(old?.assignees || '[]');
   as.filter(i => i !== q.u.id && !was.includes(i)).forEach(i => tell(i, `Новая задача: ${title}${b.due ? '\nДедлайн: ' + b.due : ''}`));
   r.json({});
 });
 
 app.delete('/api/task/:id', need(2), (q, r) => {
-  if (one('select 1 from tasks where id=? and team=?', q.params.id, q.u.team)) {
+  const t = one('select * from tasks where id=? and team=?', q.params.id, q.u.team);
+  if (t && t.status !== 'archived') return bad(r, 'Сначала переместите задачу в архив');
+  if (t) {
     for (const c of db.prepare('select files from comments where task=?').all(q.params.id))
       for (const f of JSON.parse(c.files)) if (f.id) { rmFile(f.id); db.prepare('delete from files where id=?').run(f.id); }
     db.prepare('delete from comments where task=?').run(q.params.id);
@@ -399,7 +430,7 @@ app.use((err, q, r, n) => {
 const jobs = [  
   cron.schedule('0 9 * * *', () => {
   const today = day(Date.now()), lim = day(Date.now() + 864e5), by = {};
-  db.prepare("select * from tasks where status!='done' and due!='' and due<=? order by due").all(lim)
+  db.prepare("select * from tasks where status not in ('done','archived') and due!='' and due<=? order by due").all(lim)
     .forEach(t => JSON.parse(t.assignees).forEach(id => (by[id] ??= []).push(t)));
   for (const id in by)
     tell(id, 'Дедлайны:\n' + by[id].map(t => `• ${t.title} — ${t.due < today ? 'просрочено' : t.due === today ? 'сегодня' : 'завтра'}`).join('\n'));
