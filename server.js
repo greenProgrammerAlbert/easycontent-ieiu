@@ -7,8 +7,9 @@ import fs from 'fs';
 import cron from 'node-cron';
 import { Bot, InlineKeyboard } from 'grammy';
 
-const { BOT_TOKEN, BASE_URL, PORT = 3000, TZ = 'Asia/Yekaterinburg', TEAM_QUOTA_MB = '1024', TRUST_PROXY } = process.env;
+const { BOT_TOKEN, BASE_URL, PORT = 3000, TZ = 'Asia/Yekaterinburg', TEAM_QUOTA_MB = '1024', TRUST_PROXY, BACKUP_TOKEN } = process.env;
 if (!BOT_TOKEN || !BASE_URL) { console.error('Задайте BOT_TOKEN и BASE_URL (см. .env.example)'); process.exit(1); }
+if (!BACKUP_TOKEN) { console.error('Задайте BACKUP_TOKEN (см. .env.example)'); process.exit(1); }
 const QUOTA = (Number(TEAM_QUOTA_MB) || 1024) * 1024 * 1024;
 const RANK = { none: 0, worker: 1, admin: 2, super: 3, owner: 4 };
 const RU = { none: 'нет доступа', worker: 'сотрудник', admin: 'админ', super: 'суперадмин', owner: 'создатель команды' };
@@ -156,6 +157,67 @@ const bad = (r, m) => r.status(400).json({ error: m });
 const app = express();
 app.disable('x-powered-by');
 if (TRUST_PROXY) app.set('trust proxy', 1);
+// --- Бэкап и восстановление (диск Render эфемерный, данные не переживают перезапуск) ---
+const backupAuth = (q, r, n) =>
+  BACKUP_TOKEN && safeEq(q.get('x-backup-token') || '', BACKUP_TOKEN) ? n() : r.status(401).json({ error: 'auth' });
+
+// Горячий бэкап: копия базы через backup API + архив uploads, отдаётся tar.gz
+app.get('/admin/backup', backupAuth, async (q, r) => {
+  const tmp = '.backup-' + crypto.randomUUID();
+  fs.mkdirSync(path.join('data', tmp), { recursive: true });
+  try {
+    await db.backup(path.join('data', tmp, 'app.db'));
+    const { spawn } = await import('node:child_process');
+    const tar = spawn('tar', ['czf', '-', '-C', 'data', tmp, 'uploads'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    r.set({
+      'Content-Type': 'application/gzip',
+      'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent('easycontent-backup-' + day(Date.now()) + '.tar.gz'),
+    });
+    tar.stdout.pipe(r);
+    await new Promise((res, rej) => {
+      tar.on('error', rej);
+      tar.on('close', c => (c === 0 ? res() : rej(new Error('tar exit ' + c))));
+      r.on('close', res);
+    });
+  } catch (e) {
+    console.error('backup:', e.message);
+    if (!r.headersSent) r.status(500).json({ error: 'backup failed' });
+  } finally {
+    fs.rmSync(path.join('data', tmp), { recursive: true, force: true });
+  }
+});
+
+// Восстановление: принимает tar.gz от /admin/backup, проверяет базу, заменяет данные и перезапускает процесс
+app.put('/admin/restore', backupAuth, express.raw({ type: 'application/gzip', limit: '2gb' }), async (q, r) => {
+  const stage = path.join('data', '.restore-' + crypto.randomUUID());
+  fs.mkdirSync(stage, { recursive: true });
+  try {
+    fs.writeFileSync(path.join(stage, 'b.tar.gz'), q.body);
+    const { execFile } = await import('node:child_process');
+    await new Promise((res, rej) => execFile('tar', ['xzf', path.join(stage, 'b.tar.gz'), '-C', stage], e => (e ? rej(e) : res())));
+    const dir = fs.readdirSync(stage).find(d => d.startsWith('.backup-'));
+    if (!dir) throw new Error('архив не содержит каталог бэкапа');
+    // Проверяем, что база целая и это наша схема
+    const check = new Database(path.join(stage, dir, 'app.db'), { readonly: true, fileMustExist: true });
+    const ok = check.pragma('integrity_check')[0]?.integrity_check === 'ok'
+      && !!check.prepare("select 1 from sqlite_master where type='table' and name='tasks'").get();
+    check.close();
+    if (!ok) throw new Error('база повреждена или чужая');
+    // Заменяем данные
+    db.close();
+    fs.rmSync('data/uploads', { recursive: true, force: true });
+    fs.copyFileSync(path.join(stage, dir, 'app.db'), 'data/app.db');
+    fs.cpSync(path.join(stage, 'uploads'), 'data/uploads', { recursive: true });
+    console.log('restore: данные восстановлены, перезапуск');
+    r.json({ ok: true });
+    setTimeout(() => shutdown('restore'), 500); // Render поднимет процесс заново
+  } catch (e) {
+    console.error('restore:', e.message);
+    if (!r.headersSent) r.status(400).json({ error: 'restore failed: ' + e.message });
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+});
 app.use((q, r, n) => { r.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' }); n(); });
 app.use(express.json({ limit: '100kb' }));
 app.use(express.static('public'));
@@ -334,13 +396,14 @@ app.use((err, q, r, n) => {
   r.status(s).json({ error: s === 413 ? 'Файл слишком большой (до 50 МБ)' : s === 400 ? 'Некорректный запрос' : 'Внутренняя ошибка' });
 });
 
-cron.schedule('0 9 * * *', () => {
+const jobs = [  
+  cron.schedule('0 9 * * *', () => {
   const today = day(Date.now()), lim = day(Date.now() + 864e5), by = {};
   db.prepare("select * from tasks where status!='done' and due!='' and due<=? order by due").all(lim)
     .forEach(t => JSON.parse(t.assignees).forEach(id => (by[id] ??= []).push(t)));
   for (const id in by)
     tell(id, 'Дедлайны:\n' + by[id].map(t => `• ${t.title} — ${t.due < today ? 'просрочено' : t.due === today ? 'сегодня' : 'завтра'}`).join('\n'));
-}, { timezone: TZ });
+}, { timezone: TZ }),
 // Ночью удаляем загрузки, которые так и не прикрепили к комментарию
 cron.schedule('0 3 * * *', () => {
   const old = Date.now() - 864e5;
@@ -349,7 +412,28 @@ cron.schedule('0 3 * * *', () => {
     const p = path.join('data/uploads', n);
     if (!one('select 1 from files where id=?', n) && fs.statSync(p).mtimeMs < old) fs.rmSync(p, { force: true });
   }
-}, { timezone: TZ });
+}, { timezone: TZ })
+];
 
 process.on('unhandledRejection', e => console.error('unhandled:', e));
-app.listen(PORT, () => console.log('http://localhost:' + PORT));
+
+const server = app.listen(PORT, () => console.log('http://localhost:' + PORT));
+
+// Корректная остановка: Render шлёт SIGTERM, не роняем SQLite и не дублируем polling
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Получен сигнал ${signal}, завершаем работу...`);
+  try { await bot.stop(); } catch (e) { console.error('bot stop:', e.message); }
+  jobs.forEach(j => j.stop());
+  server.close(() => {
+    try { db.close(); } catch {}
+    console.log('Остановлено корректно.');
+    process.exit(0);
+  });
+  // Если за 10 секунд не завершились — выходим принудительно
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

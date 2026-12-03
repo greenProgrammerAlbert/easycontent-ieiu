@@ -1,0 +1,27 @@
+name: backup
+on:
+  schedule:
+    - cron: '45 3 * * *'   # 03:45 UTC ежедневно; сервер к этому моменту живёт в своём TZ
+  workflow_dispatch:       # ручной запуск из вкладки Actions
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Скачать бэкап с сервера
+        run: |
+          curl -fsSL -H "x-backup-token: ${{ secrets.BACKUP_TOKEN }}" \
+            "${{ secrets.BACKUP_URL }}/admin/backup" -o backup.tar.gz
+          tar tzf backup.tar.gz >/dev/null
+      - name: Сохранить в приватный репозиторий
+        run: |
+          git clone --depth 1 https://x-access-token:${{ secrets.BACKUP_PAT }}@github.com/${{ secrets.BACKUP_REPO }}.git repo
+          cd repo
+          mkdir -p archive
+          mv ../backup.tar.gz "archive/easycontent-$(date +%F).tar.gz"
+          git config user.name "backup-bot"
+          git config user.email "backup-bot@users.noreply.github.com"
+          git add archive
+          git commit -m "backup $(date -Is)" || echo "нет изменений"
+          git push
+          
