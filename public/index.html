@@ -59,7 +59,7 @@ const setTeam=v=>{tid=String(v);try{localStorage.setItem("team",tid)}catch(e){}}
 function h(t,p,...k){const e=document.createElement(t);for(const a in p||{})a.startsWith("on")?e[a]=p[a]:a==="class"?e.className=p[a]:e.setAttribute(a,p[a]);k.flat().forEach(c=>e.append(c));return e}
 const getInit=()=>{const f=freshInit();if(f){cacheInit(f);return f}return cachedInit()};
 async function api(m,p,b){const f=b instanceof FormData;const r=await fetch("/api/"+p,{method:m,headers:{"X-Init":getInit(),"X-Team":tid,...(b&&!f?{"Content-Type":"application/json"}:{})},body:f?b:b&&JSON.stringify(b)});if(!r.ok){let m="";try{m=(await r.json()).error}catch(e){}const err=new Error(m||"Ошибка "+r.status);err.status=r.status;throw err}return r.json()}
-const rk=()=>RANK[S.me.role]||0,team=()=>S.users.filter(u=>RANK[u.role]>=1),nm=id=>(S.users.find(u=>u.id==id)||{}).name||(S.names||{})[id]||"—",fmt=d=>d.split("-").reverse().join(".");
+const rk=()=>RANK[S.me.role]||0,team=()=>S.users.filter(u=>RANK[u.role]>=1||u.id===S.me.id),nm=id=>(S.users.find(u=>u.id==id)||{}).name||(S.names||{})[id]||"—",fmt=d=>d.split("-").reverse().join(".");
 const say=m=>{const t=h("div",{style:"position:fixed;left:12px;right:12px;bottom:16px;background:#222;color:#fff;padding:10px;border-radius:8px;z-index:99"},m);(document.querySelector("dialog[open]")||document.body).append(t);setTimeout(()=>t.remove(),4000)};
 const showErr=(msg,retry)=>{$("#msg").hidden=false;$("#board").replaceChildren();$("#tabs").replaceChildren();$("#flt").replaceChildren();
  $("#msg").replaceChildren(h("div",{style:"padding:40px 20px;text-align:center;color:var(--mu)"},h("div",{style:"font-size:16px;margin-bottom:12px"},msg),h("button",{class:"on",onclick:()=>location.reload()},retry?"Повторить":"Обновить")))};
@@ -102,7 +102,8 @@ function overView(){const open=t=>t.status!=="done"&&t.status!=="archived",late=
  const pr=team().map(u=>{const ts=S.tasks.filter(t=>t.assignees.includes(u.id));return[u.name,ts.filter(open).length,ts.filter(late).length]});
  return[h("div",{class:"page"},h("div",{class:"gh"},"По отделам"),tbl(["Отдел","Открыто","Просрочено","Готово"],dr),h("div",{class:"gh"},"По людям"),tbl(["Сотрудник","Открыто","Просрочено"],pr))]}
 function teamView(){const me=S.me,mr=rk(),tr=S.transfer;
- const may=u=>u.id!==me.id&&u.role!=="owner"&&(me.role==="owner"||(me.role==="super"&&u.role!=="super")||(me.role==="admin"&&RANK[u.role]<2));
+ const may=u=>mr>=2&&u.id!==me.id&&u.role!=="owner"&&(me.role==="owner"||(me.role==="super"&&u.role!=="super")||(me.role==="admin"&&RANK[u.role]<2));
+ // Иерархия RANK: выдавать можно только роли строго ниже своей; суперадмин — с подтверждением создателя
  const opts=["none","worker",...(mr>=3?["admin","super"]:[]),...(me.role==="owner"?["owner"]:[])];
  const lbl=o=>o==="super"&&me.role!=="owner"?"Суперадмин (с подтверждением)":o==="owner"?"Передать роль создателя…":ROLE[o];
  const sure=(txt,fn)=>async e=>{if(e.target.dataset.s!=="1"){e.target.dataset.s="1";e.target.textContent=txt;return}try{await fn()}catch(x){say(x.message||"Нет прав")}};
