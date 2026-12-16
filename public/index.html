@@ -36,16 +36,37 @@ table{width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px}td,t
 <header><select id="teamSel" hidden style="width:auto;max-width:38%"></select><div class="tabs" id="tabs"></div><button id="addDept" hidden>+ Отдел</button><button id="newTask" class="on">+ Задача</button></header>
 <div id="rem" hidden></div><div id="msg" hidden></div><div id="flt" class="tabs" style="padding:0 12px 8px"></div><div id="board"></div><dialog id="dlg"></dialog>
 <script>
-const tg=Telegram.WebApp;tg.ready();tg.expand();
+const tg=Telegram.WebApp;
+// --- initData: cache to sessionStorage, wait for Telegram WebApp data ---
+const fromHash=()=>{try{const p=new URLSearchParams(location.hash.slice(1));return p.get("tgWebAppData")||""}catch(e){return""}};
+const freshInit=()=>{try{return (window.Telegram&&Telegram.WebApp&&Telegram.WebApp.initData)||fromHash()||""}catch(e){return""}};
+const cacheInit=v=>{try{if(v)sessionStorage.setItem("tg_init_data",v)}catch(e){}};
+const cachedInit=()=>{try{return sessionStorage.getItem("tg_init_data")||""}catch(e){return""}};
+cacheInit(freshInit()); // fresh WebApp.initData always overwrites the cache
+let waitEl=null;
+const showWait=t=>{$("#msg").hidden=false;$("#board").replaceChildren();$("#tabs").replaceChildren();$("#flt").replaceChildren();
+ if(!waitEl)waitEl=h("div",{style:"padding:40px 20px;text-align:center;color:var(--mu)"});
+ waitEl.replaceChildren(h("div",{style:"font-size:16px"},t));$("#msg").replaceChildren(waitEl)};
+const showStub=()=>{$("#msg").hidden=false;$("#msg").replaceChildren(h("div",{style:"padding:40px 20px;text-align:center;color:var(--mu)"},h("div",{style:"font-size:16px;margin-bottom:12px"},"Не удалось получить данные Telegram"),h("div",{style:"font-size:13px;margin-bottom:16px"},"Откройте приложение через бота в Telegram."),h("button",{class:"on",onclick:()=>location.reload()},"Обновить")))};
+const initReady=()=>{const f=freshInit();if(f){if(tg.initData!==f){try{tg.initData=f}catch(e){}}cacheInit(f);return true}return!!cachedInit()};
+try{tg.ready();tg.expand()}catch(e){}
+tg.onEvent&&tg.onEvent("setReady",()=>cacheInit(freshInit()));
+const waitInit=()=>new Promise(res=>{if(initReady())return res(true);let n=0;const iv=setInterval(()=>{n++;if(initReady()){clearInterval(iv);res(true)}else if(n>=20){clearInterval(iv);res(false)}},100)});
 const COLORS=["#999999","#e5484d","#f5a524","#30a46c","#2f6fed","#8e4ec6"],STATUS=[["new","Новые"],["doing","В работе"],["done","Готово"]];
 const ROLE={none:"Нет доступа",worker:"Сотрудник",admin:"Админ (глава отдела)",super:"Суперадмин",owner:"Создатель команды"},RANK={none:0,worker:1,admin:2,super:3,owner:4};
 let S={me:{role:"none"},teams:[],team:null,invite:null,users:[],depts:[],tasks:[],comments:[],pending:[]},cur=null,view="dept",tid="";try{tid=localStorage.getItem("team")||""}catch(e){}
 const setTeam=v=>{tid=String(v);try{localStorage.setItem("team",tid)}catch(e){}};const $=s=>document.querySelector(s);
 function h(t,p,...k){const e=document.createElement(t);for(const a in p||{})a.startsWith("on")?e[a]=p[a]:a==="class"?e.className=p[a]:e.setAttribute(a,p[a]);k.flat().forEach(c=>e.append(c));return e}
-async function api(m,p,b){const f=b instanceof FormData;const r=await fetch("/api/"+p,{method:m,headers:{"X-Init":tg.initData,"X-Team":tid,...(b&&!f?{"Content-Type":"application/json"}:{})},body:f?b:b&&JSON.stringify(b)});if(!r.ok){let m="";try{m=(await r.json()).error}catch(e){}throw new Error(m||"Ошибка "+r.status)}return r.json()}
+const getInit=()=>{const f=freshInit();if(f){cacheInit(f);return f}return cachedInit()};
+async function api(m,p,b){const f=b instanceof FormData;const r=await fetch("/api/"+p,{method:m,headers:{"X-Init":getInit(),"X-Team":tid,...(b&&!f?{"Content-Type":"application/json"}:{})},body:f?b:b&&JSON.stringify(b)});if(!r.ok){let m="";try{m=(await r.json()).error}catch(e){}const err=new Error(m||"Ошибка "+r.status);err.status=r.status;throw err}return r.json()}
 const rk=()=>RANK[S.me.role]||0,team=()=>S.users.filter(u=>RANK[u.role]>=1),nm=id=>(S.users.find(u=>u.id==id)||{}).name||(S.names||{})[id]||"—",fmt=d=>d.split("-").reverse().join(".");
 const say=m=>{const t=h("div",{style:"position:fixed;left:12px;right:12px;bottom:16px;background:#222;color:#fff;padding:10px;border-radius:8px;z-index:99"},m);(document.querySelector("dialog[open]")||document.body).append(t);setTimeout(()=>t.remove(),4000)};
-const load=async()=>{try{S=await api("GET","state");if(S.teams.length&&!S.teams.find(t=>String(t.id)===tid)){setTeam(S.teams[0].id);S=await api("GET","state")}render()}catch(e){$("#msg").hidden=false;$("#msg").textContent="Откройте приложение через бота в Telegram."}};
+const showErr=(msg,retry)=>{$("#msg").hidden=false;$("#board").replaceChildren();$("#tabs").replaceChildren();$("#flt").replaceChildren();
+ $("#msg").replaceChildren(h("div",{style:"padding:40px 20px;text-align:center;color:var(--mu)"},h("div",{style:"font-size:16px;margin-bottom:12px"},msg),h("button",{class:"on",onclick:()=>location.reload()},retry?"Повторить":"Обновить")))};
+const load=async()=>{try{S=await api("GET","state");if(S.teams.length&&!S.teams.find(t=>String(t.id)===tid)){setTeam(S.teams[0].id);S=await api("GET","state")}render()}catch(e){
+ const auth=e.status===401||e.status===403||!getInit();
+ if(auth)showErr("Откройте приложение через бота в Telegram.",false);
+ else showErr(e.message||"Сбой сети. Проверьте соединение.",true)}};
 function dueInfo(t){if(!t.due||t.status==="done"||t.status==="archived")return null;const d=Math.floor((new Date(t.due+"T23:59:59")-Date.now())/864e5);return d<0?["Просрочено",1]:d===0?["Сегодня",1]:d===1?["Завтра",0]:null}
 let flt="all";
 const keep=t=>flt==="mine"?t.assignees.includes(S.me.id):flt==="late"?!!(dueInfo(t)&&dueInfo(t)[0]==="Просрочено"):true;
@@ -119,5 +140,7 @@ function edit(t){
  if(!isNew)drawC();d.showModal()}
 $("#newTask").onclick=()=>cur?edit({dept:cur}):say("Сначала нужен отдел.");
 $("#addDept").onclick=()=>{const d=$("#dlg"),i=h("input",{placeholder:"Название отдела"});d.replaceChildren(h("label",{},"Новый отдел"),i,h("div",{class:"row",style:"margin-top:12px"},h("button",{class:"on",onclick:async()=>{if(!i.value.trim())return;try{await api("POST","dept",{name:i.value.trim()});d.close();load()}catch(e){say("Нет прав")}}},"Создать"),h("button",{onclick:()=>d.close()},"Отмена")));d.showModal()};
-load();setInterval(()=>{if(!document.querySelector("dialog[open]"))load()},20000);
+const boot=async()=>{showWait("Подключаемся к Telegram...");
+ if(!await waitInit()){showStub();return}
+ $("#msg").hidden=true;if(!document.querySelector("dialog[open]"))$("#board").replaceChildren();load();setInterval(()=>{if(!document.querySelector("dialog[open]"))load()},20000)};
 </script></body></html>
