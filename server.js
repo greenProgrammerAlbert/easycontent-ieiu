@@ -43,6 +43,8 @@ const newCode = () => crypto.randomBytes(6).toString('hex');
 const clean = (v, max) => String(v ?? '').trim().slice(0, max);
 const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 const mayManage = (me, target) => target !== 'owner' && (me === 'owner' || (me === 'super' && target !== 'super') || (me === 'admin' && RANK[target] < 2));
+// Назначать в ответственные можно только участников с ролью worker и выше (RANK >= 1)
+const canAssign = (teamId, userId) => { const m = member(teamId, userId); return !!m && RANK[m.role] >= 1; };
 const rmFile = id => fs.rmSync(path.join('data/uploads', id), { force: true });
 
 // Файлы: тип определяется по содержимому, а не по имени и заявленному типу
@@ -308,9 +310,12 @@ app.post('/api/role', need(2), (q, r) => {
   if (!tm || !(role in RANK) || role === 'owner') return bad(r, 'bad');
   const tr = tm.role;
   if (target === me.id || !mayManage(me.role, tr)) return r.status(403).json({ error: 'Нет прав' });
+  const isSuperReq = role === 'super' && me.role === 'super'; // путь подтверждения создателем — исключение из иерархии
+  // Иерархия RANK: менять можно только на роль строго ниже своей; admin ставит лишь worker/none
+  if (!isSuperReq && RANK[role] >= RANK[me.role]) return r.status(403).json({ error: 'Нет прав' });
   if (me.role === 'admin' && RANK[role] >= 2) return r.status(403).json({ error: 'Нет прав' });
   if (RANK[role] >= 2 && RANK[me.role] < 3) return r.status(403).json({ error: 'Нет прав' });
-  if (role === 'super' && me.role === 'super') {
+  if (isSuperReq) {
     db.prepare('insert or replace into requests values(?,?,?,?)').run(T, target, me.id, Date.now());
     const k = new InlineKeyboard().text('Подтвердить', `sup:y:${T}:${target}`).text('Отклонить', `sup:n:${T}:${target}`);
     owners(T).forEach(o => tell(o, `${me.name} просит выдать роль суперадмина: ${nameOf(target)}.`, k));
@@ -362,7 +367,7 @@ app.post('/api/task', need(1), (q, r) => {
   if (b.due && !/^\d{4}-\d{2}-\d{2}$/.test(b.due)) return bad(r, 'Неверная дата');
   if (!one('select 1 from depts where id=? and team=?', b.dept, T)) return bad(r, 'Неверный отдел');
   const color = /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#999999';
-  const as = [...new Set((Array.isArray(b.assignees) ? b.assignees : []).slice(0, 30).map(Number))].filter(x => member(T, x));
+  const as = [...new Set((Array.isArray(b.assignees) ? b.assignees : []).slice(0, 30).map(Number))].filter(x => canAssign(T, x));
   const v = [b.dept, title, clean(b.descr, 5000), b.due || '', b.status, color, clean(b.tags, 200), JSON.stringify(as)];
   let old;
   if (b.id) {
