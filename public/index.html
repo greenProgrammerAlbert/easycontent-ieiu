@@ -10,7 +10,7 @@ html,body{overflow-x:clip;max-width:100%}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,sans-serif}
 header{display:flex;gap:8px;align-items:center;padding:10px 12px;flex-wrap:wrap;max-width:100%}
 .tabs{display:flex;gap:8px;flex-wrap:wrap;flex:1;min-width:0}
-.tabs button{min-height:36px}
+.tabs button{min-height:36px}header>button{min-height:36px}
 button,input,select,textarea{font:inherit;color:inherit}
 button{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:6px 10px;white-space:nowrap}
 button.on{background:var(--ac);color:#fff;border-color:var(--ac)}
@@ -142,7 +142,7 @@ function edit(t){
  const onCancel=e=>{if(hasDraft()&&!confirm("У вас есть неотправленный комментарий. Закрыть без отправки?"))e.preventDefault()};
  d.addEventListener("cancel",onCancel);
  const send=h("button",{onclick:async()=>{const fl=[...fi.files];if(!ci.value.trim()&&!fl.length)return;send.disabled=true;const files=[];
-   try{for(const x of fl){const fd=new FormData();fd.append("f",x);files.push(await api("POST","upload",fd))}await api("POST","comment",{task:t.id,text:ci.value.trim(),files:files.map(x=>x.id)});ci.value="";fi.value="";await load();drawC()}catch(e){say(e.message||"Не удалось отправить")}send.disabled=false}},"Отправить комментарий");
+   try{for(const x of fl){const fd=new FormData();fd.append("f",x);files.push(await api("POST","upload",fd))}await api("POST","comment",{task:t.id,text:ci.value.trim(),files:files.map(x=>x.id)});ci.value="";fi.value="";S.comments=(await api("GET","state")).comments;drawC()}catch(e){say(e.message||"Не удалось отправить")}send.disabled=false}},"Отправить комментарий");
  ci.onkeydown=e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();send.click()}};
  // archive/restore changes only the status: never submits unsaved field edits, uses the stored title (never empty)
  const setStatus=async st=>{try{await api("POST","task",{id:t.id,dept:t.dept,title:t.title,descr:t.descr,due:t.due,status:st,color:col,tags:t.tags,assignees:[...sel]});closeDlg();load()}catch(e){say(e.message||"Не удалось")}};
@@ -163,4 +163,5 @@ $("#addDept").onclick=()=>{const d=$("#dlg"),i=h("input",{placeholder:"Назв�
 const boot=async()=>{showWait("Подключаемся к Telegram...");
  if(!await waitInit()){showStub();return}
  $("#msg").hidden=true;if(!document.querySelector("dialog[open]"))$("#board").replaceChildren();load();setInterval(()=>{if(!document.querySelector("dialog[open]"))load()},20000)};
+boot();
 </script></body></html>
