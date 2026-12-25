@@ -10,7 +10,7 @@ html,body{overflow-x:clip;max-width:100%}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,sans-serif}
 header{display:flex;gap:8px;align-items:center;padding:10px 12px;flex-wrap:wrap;max-width:100%}
 .tabs{display:flex;gap:8px;flex-wrap:wrap;flex:1;min-width:0}
-.tabs button{min-height:36px}
+.tabs button{min-height:36px}header>button{min-height:36px}
 button,input,select,textarea{font:inherit;color:inherit}
 button{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:6px 10px;white-space:nowrap}
 button.on{background:var(--ac);color:#fff;border-color:var(--ac)}
@@ -68,7 +68,9 @@ const setTeam=v=>{tid=String(v);try{localStorage.setItem("team",tid)}catch(e){}}
 function h(t,p,...k){const e=document.createElement(t);for(const a in p||{})a.startsWith("on")?e[a]=p[a]:a==="class"?e.className=p[a]:e.setAttribute(a,p[a]);k.flat().forEach(c=>e.append(c));return e}
 const getInit=()=>{const f=freshInit();if(f){cacheInit(f);return f}return cachedInit()};
 async function api(m,p,b){const f=b instanceof FormData;const r=await fetch("/api/"+p,{method:m,headers:{"X-Init":getInit(),"X-Team":tid,...(b&&!f?{"Content-Type":"application/json"}:{})},body:f?b:b&&JSON.stringify(b)});if(!r.ok){let m="";try{m=(await r.json()).error}catch(e){}const err=new Error(m||"Ошибка "+r.status);err.status=r.status;throw err}return r.json()}
-const rk=()=>RANK[S.me.role]||0,team=()=>S.users.filter(u=>RANK[u.role]>=1||u.id===S.me.id),nm=id=>(S.users.find(u=>u.id==id)||{}).name||(S.names||{})[id]||"—",fmt=d=>d.split("-").reverse().join(".");
+const rk=()=>RANK[S.me.role]||0,team=()=>S.users.filter(u=>RANK[u.role]>=1||u.id===S.me.id),nm=id=>(S.users.find(u=>u.id==id)||{}).name||(S.names||{})[id]||"—",
+fmt=d=>d.split("-").reverse().join("."),
+fmtAll=d=>!d?"":d.length>10?fmt(d.slice(0,10))+" "+d.slice(11):fmt(d);
 const say=m=>{const t=h("div",{style:"position:fixed;left:12px;right:12px;bottom:16px;background:#222;color:#fff;padding:10px;border-radius:8px;z-index:99"},m);(document.querySelector("dialog[open]")||document.body).append(t);setTimeout(()=>t.remove(),4000)};
 const showErr=(msg,retry)=>{$("#msg").hidden=false;$("#board").replaceChildren();$("#tabs").replaceChildren();$("#flt").replaceChildren();
  $("#msg").replaceChildren(h("div",{style:"padding:40px 20px;text-align:center;color:var(--mu)"},h("div",{style:"font-size:16px;margin-bottom:12px"},msg),h("button",{class:"on",onclick:()=>location.reload()},retry?"Повторить":"Обновить")))};
@@ -76,7 +78,10 @@ const load=async()=>{try{S=await api("GET","state");if(S.teams.length&&!S.teams.
  const auth=e.status===401||e.status===403||!getInit();
  if(auth)showErr("Откройте приложение через бота в Telegram.",false);
  else showErr(e.message||"Сбой сети. Проверьте соединение.",true)}};
-function dueInfo(t){if(!t.due||t.status==="done"||t.status==="archived")return null;const d=Math.floor((new Date(t.due+"T23:59:59")-Date.now())/864e5);return d<0?["Просрочено",1]:d===0?["Сегодня",1]:d===1?["Завтра",0]:null}
+// due: YYYY-MM-DD (действует до конца дня) или YYYY-MM-DDTHH:MM (точность до минуты); всё в локальном поясе устройства
+function dueMs(d,end){const y=+d.slice(0,4),mo=+d.slice(5,7)-1,da=+d.slice(8,10),dt=d.length>10,hh=dt?+d.slice(11,13):0,mi=dt?+d.slice(14,16):0;return new Date(y,mo,da,end&&!dt?23:hh,end&&!dt?59:mi,end&&!dt?59:0,end&&!dt?999:0).getTime()}
+function dueInfo(t){if(!t.due||t.status==="done"||t.status==="archived")return null;const now=Date.now(),end=dueMs(t.due,true),today=new Date().setHours(0,0,0,0);
+ if(end<now)return["Просрочено",1];if(t.due.length>10)return null;const d=Math.floor((end-today)/864e5);return d===0?["Сегодня",1]:d===1?["Завтра",0]:null}
 let flt="all";
 const keep=t=>flt==="mine"?t.assignees.includes(S.me.id):flt==="late"?!!(dueInfo(t)&&dueInfo(t)[0]==="Просрочено"):true;
 function fltBar(){const f=$("#flt");if(view!=="dept"&&view!=="plan"){f.replaceChildren();return}f.replaceChildren(...[["all","Все"],["mine","Мои"],["late","Просроченные"]].map(([k,l])=>h("button",{class:flt===k?"on":"",onclick:()=>{flt=k;render()}},l)))}
@@ -103,8 +108,8 @@ function render(){
  const mine=S.tasks.filter(t=>t.assignees.includes(S.me.id)&&dueInfo(t));$("#rem").hidden=!mine.length;$("#rem").textContent=mine.map(t=>t.title+" ("+dueInfo(t)[0].toLowerCase()+")").join("; ");
  if(view==="dept"&&!S.depts.length){$("#msg").hidden=false;$("#msg").textContent=r>=2?"Добавьте первый отдел: «+ Отдел».":"Отделов пока нет — их создаёт администратор.";b.replaceChildren();return}
  fltBar();b.replaceChildren(...({dept:boardView,plan:planView,over:overView,team:teamView,arch:archView}[view]()))}
-function boardView(){const ts=S.tasks.filter(t=>t.dept===cur&&keep(t));return STATUS.map(([s,l])=>{const list=ts.filter(t=>t.status===s).sort((a,b)=>(a.due||"9")>(b.due||"9")?1:-1);return h("div",{class:"col"},h("h2",{},h("span",{},l),h("span",{},String(list.length))),...list.map(t=>card(t)))})}
-function planView(){const ts=S.tasks.filter(t=>t.status!=="archived"&&keep(t)).sort((a,b)=>(a.due||"9")>(b.due||"9")?1:-1),out=[];let last;for(const t of ts){const k=t.due||"";if(k!==last){out.push(h("div",{class:"gh"},k?fmt(k):"Без срока"));last=k}out.push(card(t,1))}return[h("div",{class:"page"},...(out.length?out:[h("div",{class:"gh"},"Задач пока нет")]),...leaveBtn())]}
+function boardView(){const ts=S.tasks.filter(t=>t.dept===cur&&keep(t));return STATUS.map(([s,l])=>{const list=ts.filter(t=>t.status===s).sort((a,b)=>(a.due?dueMs(a.due,false):8e15)-(b.due?dueMs(b.due,false):8e15));return h("div",{class:"col"},h("h2",{},h("span",{},l),h("span",{},String(list.length))),...list.map(t=>card(t)))})}
+function planView(){const ts=S.tasks.filter(t=>t.status!=="archived"&&keep(t)).sort((a,b)=>(a.due?dueMs(a.due,false):8e15)-(b.due?dueMs(b.due,false):8e15)),out=[];let last;for(const t of ts){const k=t.due||"";if(k!==last){out.push(h("div",{class:"gh"},k?fmtAll(k):"Без срока"));last=k}out.push(card(t,1))}return[h("div",{class:"page"},...(out.length?out:[h("div",{class:"gh"},"Задач пока нет")]),...leaveBtn())]}
 function tbl(head,rows){return h("table",{},h("tr",{},...head.map(x=>h("th",{},x))),...rows.map(r=>h("tr",{},...r.map(x=>h("td",{},String(x))))))}
 function overView(){const open=t=>t.status!=="done"&&t.status!=="archived",late=t=>{const i=dueInfo(t);return i&&i[0]==="Просрочено"};
  const dr=S.depts.map(d=>{const ts=S.tasks.filter(t=>t.dept===d.id&&t.status!=="archived");return[d.name,ts.filter(open).length,ts.filter(late).length,ts.filter(t=>t.status==="done").length]});
@@ -123,15 +128,20 @@ function teamView(){const me=S.me,mr=rk(),tr=S.transfer;
    row.append(s,h("button",{onclick:sure("Точно?",async()=>{await api("POST","member/remove",{user:u.id});await load()})},"Исключить"))}
   return row}),...(me.role!=="owner"?[h("button",{style:"margin-top:16px",onclick:sure("Точно выйти из команды?",async()=>{await api("POST","leave",{});setTeam("");await load()})},"Выйти из команды")]:[]))]}
 function card(t,showDept){const di=dueInfo(t),n=S.comments.filter(c=>c.task===t.id).length,d=S.depts.find(x=>x.id===t.dept);
- const c=h("div",{class:"task",onclick:()=>edit(t)},h("div",{},t.title),h("div",{class:"meta"},showDept&&d?h("span",{},d.name+" · "+(STATUS.find(x=>x[0]===t.status)||["","Архив"])[1]):"",t.due?h("span",{class:di&&di[1]?"late":""},"📅 "+fmt(t.due)+(di?" · "+di[0]:"")):"",t.assignees.length?h("span",{},"👤 "+t.assignees.map(nm).join(", ")):"",n?h("span",{},"💬 "+n):"",...(t.tags||"").split(",").map(x=>x.trim()).filter(Boolean).map(x=>h("span",{class:"tag"},x))));
+ const c=h("div",{class:"task",onclick:()=>edit(t)},h("div",{},t.title),h("div",{class:"meta"},showDept&&d?h("span",{},d.name+" · "+(STATUS.find(x=>x[0]===t.status)||["","Архив"])[1]):"",t.due?h("span",{class:di&&di[1]?"late":""},"📅 "+fmtAll(t.due)+(di?" · "+di[0]:"")):"",t.assignees.length?h("span",{},"👤 "+t.assignees.map(nm).join(", ")):"",n?h("span",{},"💬 "+n):"",...(t.tags||"").split(",").map(x=>x.trim()).filter(Boolean).map(x=>h("span",{class:"tag"},x))));
  c.style.setProperty("--c",t.color);return c}
 function linkify(s){return String(s||"").split(/(https:\/\/[^\s]+)/g).map((p,i)=>i%2?h("a",{href:p,target:"_blank",rel:"noopener"},p):p)}
 function media(f){const u=f.url||"",ty=f.type||"";if(!u.startsWith("/f/"))return"";return ty.startsWith("image")?h("img",{src:u,loading:"lazy"}):ty.startsWith("video")?h("video",{src:u,controls:"",preload:"metadata"}):h("a",{href:u,target:"_blank"},"📎 "+(f.name||"файл"))}
 function edit(t){
  const isNew=!t.id;t=Object.assign({status:"new",color:COLORS[0],dept:cur,assignees:[],tags:"",due:"",descr:""},t);const d=$("#dlg");
- const f={title:h("input",{placeholder:"Название"}),descr:h("textarea",{rows:3,placeholder:"Описание"}),due:h("input",{type:"date"}),tags:h("input",{placeholder:"Метки через запятую"}),status:h("select",{},...[...STATUS,...(t.status==="archived"?[["archived","Архив"]]:[])].map(([v,l])=>h("option",{value:v},l)))};
- f.title.value=t.title||"";f.descr.value=t.descr;f.due.value=t.due;f.tags.value=t.tags;f.status.value=t.status;let col=t.color;const sel=new Set(t.assignees);
- const pl=st=>({id:t.id,dept:t.dept,title:f.title.value.trim(),descr:f.descr.value,due:f.due.value,status:st||f.status.value,color:col,tags:f.tags.value,assignees:[...sel]});
+ const f={title:h("input",{placeholder:"Название"}),descr:h("textarea",{rows:3,placeholder:"Описание"}),due:h("input",{type:"datetime-local"}),tags:h("input",{placeholder:"Метки через запятую"}),status:h("select",{},...[...STATUS,...(t.status==="archived"?[["archived","Архив"]]:[])].map(([v,l])=>h("option",{value:v},l)))};
+ f.title.value=t.title||"";f.descr.value=t.descr;f.due.value=t.due.length===10?t.due+"T18:00":t.due;f.tags.value=t.tags;f.status.value=t.status;
+ // новые задачи: дедлайн по умолчанию сегодня 18:00; старые date-only не меняем, пока поле не тронуто
+ let dueEdited=!isNew;
+ if(isNew){const n=new Date();f.due.value=n.getFullYear()+"-"+String(n.getMonth()+1).padStart(2,"0")+"-"+String(n.getDate()).padStart(2,"0")+"T18:00"}
+ f.due.oninput=()=>{dueEdited=true};
+ let col=t.color;const sel=new Set(t.assignees);
+ const pl=st=>({id:t.id,dept:t.dept,title:f.title.value.trim(),descr:f.descr.value,due:isNew?f.due.value:dueEdited?f.due.value:t.due,status:st||f.status.value,color:col,tags:f.tags.value,assignees:[...sel]});
  const ppl=h("div",{},...team().map(u=>{const c=h("input",{type:"checkbox"});c.checked=sel.has(u.id);c.onchange=()=>c.checked?sel.add(u.id):sel.delete(u.id);return h("label",{class:"chk"},c,u.name)}));
  const sw=h("div",{class:"sw"},...COLORS.map(c=>{const i=h("i",{class:c===col?"on":"",onclick:()=>{col=c;sw.querySelectorAll("i").forEach(x=>x.classList.toggle("on",x===i))}});i.style.background=c;return i}));
  const cm=h("div"),drawC=()=>cm.replaceChildren(...S.comments.filter(c=>c.task===t.id).sort((a,b)=>a.ts-b.ts).map(c=>h("div",{class:"cm"},h("b",{},nm(c.author)+" · "+new Date(c.ts).toLocaleString("ru")),h("div",{},linkify(c.text)),...c.files.map(media))));
@@ -142,7 +152,7 @@ function edit(t){
  const onCancel=e=>{if(hasDraft()&&!confirm("У вас есть неотправленный комментарий. Закрыть без отправки?"))e.preventDefault()};
  d.addEventListener("cancel",onCancel);
  const send=h("button",{onclick:async()=>{const fl=[...fi.files];if(!ci.value.trim()&&!fl.length)return;send.disabled=true;const files=[];
-   try{for(const x of fl){const fd=new FormData();fd.append("f",x);files.push(await api("POST","upload",fd))}await api("POST","comment",{task:t.id,text:ci.value.trim(),files:files.map(x=>x.id)});ci.value="";fi.value="";await load();drawC()}catch(e){say(e.message||"Не удалось отправить")}send.disabled=false}},"Отправить комментарий");
+   try{for(const x of fl){const fd=new FormData();fd.append("f",x);files.push(await api("POST","upload",fd))}await api("POST","comment",{task:t.id,text:ci.value.trim(),files:files.map(x=>x.id)});ci.value="";fi.value="";S.comments=(await api("GET","state")).comments;drawC()}catch(e){say(e.message||"Не удалось отправить")}send.disabled=false}},"Отправить комментарий");
  ci.onkeydown=e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();send.click()}};
  // archive/restore changes only the status: never submits unsaved field edits, uses the stored title (never empty)
  const setStatus=async st=>{try{await api("POST","task",{id:t.id,dept:t.dept,title:t.title,descr:t.descr,due:t.due,status:st,color:col,tags:t.tags,assignees:[...sel]});closeDlg();load()}catch(e){say(e.message||"Не удалось")}};
@@ -163,4 +173,5 @@ $("#addDept").onclick=()=>{const d=$("#dlg"),i=h("input",{placeholder:"Назв�
 const boot=async()=>{showWait("Подключаемся к Telegram...");
  if(!await waitInit()){showStub();return}
  $("#msg").hidden=true;if(!document.querySelector("dialog[open]"))$("#board").replaceChildren();load();setInterval(()=>{if(!document.querySelector("dialog[open]"))load()},20000)};
+boot();
 </script></body></html>
