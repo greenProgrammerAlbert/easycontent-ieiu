@@ -57,8 +57,14 @@ const dueMs = (due, endOfDay) => {
   const base = Date.UTC(y, mo - 1, da, hh, mi) - offAt(Date.UTC(y, mo - 1, da, 12)) * 60000;
   if (!endOfDay) return base;
   // конец дня в TZ: и для старых YYYY-MM-DD, и для задач со временем (окно дайджеста)
+<<<<<<< HEAD
   const next = new Date(Date.UTC(y, mo - 1, da + 1)).toISOString().slice(0, 10);
   return dueMs(next, false) - 1; // начало следующего календарного дня в TZ минус 1 мс
+=======
+  const eod = new Date(Date.UTC(y, mo - 1, da));
+  do { eod.setUTCDate(eod.getUTCDate() + 1) } while (day(eod.getTime()) === day(base + 432e5));
+  return eod.getTime() - 1;
+>>>>>>> 65edbe2c294fda3c0df89ea2d38adac9886c83bf
 };
 // Человекочитаемый дедлайн для уведомлений бота: 25.12.2026 или 25.12.2026 18:00
 const fmtDue = d => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(d) ? d.slice(8, 10) + '.' + d.slice(5, 7) + '.' + d.slice(0, 4) + ' ' + d.slice(11) : d.split('-').reverse().join('.');
@@ -464,9 +470,14 @@ const jobs = [
         const due = String(t.due), timed = due.length > 10, end = dueMs(due, true), start = dueMs(due, false); // date-only: действительна до 23:59
         if (Number.isNaN(end)) return;
         const d = day(end - 1); // день дедлайна в TZ
+<<<<<<< HEAD
         const overdue = end < now; // день дедлайна уже закончился
         if (d !== today && d !== tomorrow && !overdue) return; // в окно попадают сегодня, завтра и всё просроченное
         const label = timed ? fmtDue(due) + (start < now ? ' · просрочено' : '') : overdue ? 'просрочено' : d === today ? 'сегодня' : 'завтра';
+=======
+        if (d !== today && d !== tomorrow && !(timed && end < now)) return; // в окно попадают сегодня/завтра (+просроченные timed)
+        const label = timed ? fmtDue(due) + (start < now ? ' · просрочено' : '') : d === today ? 'сегодня' : 'завтра'; // timed — сравнение с точностью до минуты
+>>>>>>> 65edbe2c294fda3c0df89ea2d38adac9886c83bf
         JSON.parse(t.assignees).forEach(id => (by[id] ??= []).push({ team: teamName(t.team), line: `• ${t.title} — ${label}` }));
       });
     for (const id in by) {
