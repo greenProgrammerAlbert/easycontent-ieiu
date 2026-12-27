@@ -39,10 +39,35 @@ const owners = team => ids("select user from members where team=? and role='owne
 const staff = team => ids("select user from members where team=? and role in ('owner','super','admin')", team);
 const saveUser = (id, name) => db.prepare('insert into users(id,name) values(?,?) on conflict(id) do update set name=excluded.name').run(id, name);
 const day = ms => new Date(ms).toLocaleDateString('sv', { timeZone: TZ });
+// --- Дедлайны: due хранится как YYYY-MM-DD или YYYY-MM-DDTHH:MM (всё в часовом поясе TZ, без UTC-сдвига) ---
+const DUE_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/;
+// Смещение TZ (в минутах) на указанный момент — вычисляется через Intl, DST учитывается автоматически
+const offAt = ms => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: TZ, hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(ms).map(x => [x.type, x.value]));
+  return Math.round((Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second) - ms) / 60000);
+};
+// Миллисекунды локального момента due в TZ; для date-only endOfDay=true даёт конец дня (23:59:59.999)
+const dueMs = (due, endOfDay) => {
+  if (!DUE_RE.test(due)) return NaN;
+  const [y, mo, da] = due.slice(0, 10).split('-').map(Number), hh = +(due.slice(11, 13) || 0), mi = +(due.slice(14, 16) || 0);
+  if (mo < 1 || mo > 12 || da < 1 || da > 31 || hh > 23 || mi > 59) return NaN;
+  // проверка реального существования даты: 31.02 и т.п. дают другой день месяца
+  const probe = new Date(Date.UTC(y, mo - 1, da)), pd = probe.getUTCFullYear() * 10000 + (probe.getUTCMonth() + 1) * 100 + probe.getUTCDate();
+  if (pd !== y * 10000 + mo * 100 + da) return NaN;
+  const base = Date.UTC(y, mo - 1, da, hh, mi) - offAt(Date.UTC(y, mo - 1, da, 12)) * 60000;
+  if (!endOfDay) return base;
+  // конец дня в TZ: и для старых YYYY-MM-DD, и для задач со временем (окно дайджеста)
+  const next = new Date(Date.UTC(y, mo - 1, da + 1)).toISOString().slice(0, 10);
+  return dueMs(next, false) - 1; // начало следующего календарного дня в TZ минус 1 мс
+};
+// Человекочитаемый дедлайн для уведомлений бота: 25.12.2026 или 25.12.2026 18:00
+const fmtDue = d => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(d) ? d.slice(8, 10) + '.' + d.slice(5, 7) + '.' + d.slice(0, 4) + ' ' + d.slice(11) : d.split('-').reverse().join('.');
 const newCode = () => crypto.randomBytes(6).toString('hex');
 const clean = (v, max) => String(v ?? '').trim().slice(0, max);
 const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 const mayManage = (me, target) => target !== 'owner' && (me === 'owner' || (me === 'super' && target !== 'super') || (me === 'admin' && RANK[target] < 2));
+// Назначать в ответственные можно только участников с ролью worker и выше (RANK >= 1)
+const canAssign = (teamId, userId) => { const m = member(teamId, userId); return !!m && RANK[m.role] >= 1; };
 const rmFile = id => fs.rmSync(path.join('data/uploads', id), { force: true });
 
 // Файлы: тип определяется по содержимому, а не по имени и заявленному типу
@@ -100,8 +125,8 @@ bot.callbackQuery(/^sup:([yn]):(\d+):(\d+)$/, async c => {
   const r = one('select * from requests where team=? and user=?', team, id);
   if (!r) return c.editMessageText('Заявка уже обработана.');
   db.prepare('delete from requests where team=? and user=?').run(team, id);
-  if (a === 'y') {
-    db.prepare("update members set role='super' where team=? and user=?").run(team, id);
+  if (a === 'y' && member(team, id)) {
+    db.prepare("update members set role='super' where team=? and user=? and role!='owner'").run(team, id);
     tell(id, 'Вам выдана роль суперадмина.');
     tell(r.by, `Заявка подтверждена: ${nameOf(id)} теперь суперадмин.`);
   } else tell(r.by, `Заявка отклонена: ${nameOf(id)}.`);
@@ -181,7 +206,7 @@ app.get('/admin/backup', backupAuth, async (q, r) => {
     await new Promise((res, rej) => {
       tar.on('error', rej);
       tar.on('close', c => (c === 0 ? res() : rej(new Error('tar exit ' + c))));
-      r.on('close', res);
+      r.on('close', () => { tar.kill(); res(); });
     });
   } catch (e) {
     console.error('backup:', e.message);
@@ -308,9 +333,12 @@ app.post('/api/role', need(2), (q, r) => {
   if (!tm || !(role in RANK) || role === 'owner') return bad(r, 'bad');
   const tr = tm.role;
   if (target === me.id || !mayManage(me.role, tr)) return r.status(403).json({ error: 'Нет прав' });
+  const isSuperReq = role === 'super' && me.role === 'super'; // путь подтверждения создателем — исключение из иерархии
+  // Иерархия RANK: менять можно только на роль строго ниже своей; admin ставит лишь worker/none
+  if (!isSuperReq && RANK[role] >= RANK[me.role]) return r.status(403).json({ error: 'Нет прав' });
   if (me.role === 'admin' && RANK[role] >= 2) return r.status(403).json({ error: 'Нет прав' });
   if (RANK[role] >= 2 && RANK[me.role] < 3) return r.status(403).json({ error: 'Нет прав' });
-  if (role === 'super' && me.role === 'super') {
+  if (isSuperReq) {
     db.prepare('insert or replace into requests values(?,?,?,?)').run(T, target, me.id, Date.now());
     const k = new InlineKeyboard().text('Подтвердить', `sup:y:${T}:${target}`).text('Отклонить', `sup:n:${T}:${target}`);
     owners(T).forEach(o => tell(o, `${me.name} просит выдать роль суперадмина: ${nameOf(target)}.`, k));
@@ -359,10 +387,10 @@ app.post('/api/task', need(1), (q, r) => {
   const title = clean(b.title, 200);
   if (!title) return bad(r, 'Нужно название');
   if (!STATUSES.includes(b.status) || (!b.id && b.status === 'archived')) return bad(r, 'Неверный статус');
-  if (b.due && !/^\d{4}-\d{2}-\d{2}$/.test(b.due)) return bad(r, 'Неверная дата');
+  if (b.due && (!DUE_RE.test(b.due) || Number.isNaN(dueMs(String(b.due), false)))) return bad(r, 'Неверная дата');
   if (!one('select 1 from depts where id=? and team=?', b.dept, T)) return bad(r, 'Неверный отдел');
   const color = /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#999999';
-  const as = [...new Set((Array.isArray(b.assignees) ? b.assignees : []).slice(0, 30).map(Number))].filter(x => member(T, x));
+  const as = [...new Set((Array.isArray(b.assignees) ? b.assignees : []).slice(0, 30).map(Number))].filter(x => canAssign(T, x));
   const v = [b.dept, title, clean(b.descr, 5000), b.due || '', b.status, color, clean(b.tags, 200), JSON.stringify(as)];
   let old;
   if (b.id) {
@@ -375,7 +403,7 @@ app.post('/api/task', need(1), (q, r) => {
   if (old && old.status !== 'done' && b.status === 'done')
     as.filter(i => i !== q.u.id).forEach(i => tell(i, `Задача «${title}» закрыта (${q.u.name}).`));
   const was = JSON.parse(old?.assignees || '[]');
-  as.filter(i => i !== q.u.id && !was.includes(i)).forEach(i => tell(i, `Новая задача: ${title}${b.due ? '\nДедлайн: ' + b.due : ''}`));
+  as.filter(i => i !== q.u.id && !was.includes(i)).forEach(i => tell(i, `Новая задача: ${title}${b.due ? '\nДедлайн: ' + fmtDue(String(b.due)) : ''}`));
   r.json({});
 });
 
@@ -427,14 +455,26 @@ app.use((err, q, r, n) => {
   r.status(s).json({ error: s === 413 ? 'Файл слишком большой (до 50 МБ)' : s === 400 ? 'Некорректный запрос' : 'Внутренняя ошибка' });
 });
 
-const jobs = [  
+const jobs = [
+  // Утренний дайджест дедлайнов (точность до минуты в TZ; старые date-only задачи действительны до конца дня)
   cron.schedule('0 9 * * *', () => {
-  const today = day(Date.now()), lim = day(Date.now() + 864e5), by = {};
-  db.prepare("select * from tasks where status not in ('done','archived') and due!='' and due<=? order by due").all(lim)
-    .forEach(t => JSON.parse(t.assignees).forEach(id => (by[id] ??= []).push(t)));
-  for (const id in by)
-    tell(id, 'Дедлайны:\n' + by[id].map(t => `• ${t.title} — ${t.due < today ? 'просрочено' : t.due === today ? 'сегодня' : 'завтра'}`).join('\n'));
-}, { timezone: TZ }),
+    const now = Date.now(), today = day(now), tomorrow = day(now + 864e5), by = {};
+    db.prepare("select id,title,due,team,assignees from tasks where status not in ('done','archived') and due!=''").all()
+      .forEach(t => {
+        const due = String(t.due), timed = due.length > 10, end = dueMs(due, true), start = dueMs(due, false); // date-only: действительна до 23:59
+        if (Number.isNaN(end)) return;
+        const d = day(end - 1); // день дедлайна в TZ
+        const overdue = end < now; // день дедлайна уже закончился
+        if (d !== today && d !== tomorrow && !overdue) return; // в окно попадают сегодня, завтра и всё просроченное
+        const label = timed ? fmtDue(due) + (start < now ? ' · просрочено' : '') : overdue ? 'просрочено' : d === today ? 'сегодня' : 'завтра';
+        JSON.parse(t.assignees).forEach(id => (by[id] ??= []).push({ team: teamName(t.team), line: `• ${t.title} — ${label}` }));
+      });
+    for (const id in by) {
+      const list = by[id].sort((a, b) => a.line.localeCompare(b.line));
+      const multi = new Set(list.map(x => x.team)).size > 1; // пользователь в нескольких командах — указываем название
+      tell(id, 'Дедлайны:\n' + list.map(x => (multi && x.team ? `[${x.team}] ` : '') + x.line).join('\n'));
+    }
+  }, { timezone: TZ }),
 // Ночью удаляем загрузки, которые так и не прикрепили к комментарию
 cron.schedule('0 3 * * *', () => {
   const old = Date.now() - 864e5;
