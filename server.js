@@ -4,6 +4,7 @@ import multer from 'multer';
 import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 import cron from 'node-cron';
 import { Bot, InlineKeyboard } from 'grammy';
 
@@ -277,7 +278,9 @@ app.put('/admin/restore', backupAuth, (q, r, n) => (RESTORE_ENABLED === '1' ? n(
 });
 app.use((q, r, n) => { r.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' }); n(); });
 app.use(express.json({ limit: '100kb' }));
-app.use(express.static('public'));
+const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
+app.use(express.static(PUBLIC_DIR));
+app.get('/', (q, r) => r.sendFile(path.join(PUBLIC_DIR, 'index.html')));
 
 // Отдача файлов по подписанной временной ссылке
 app.get('/f/:id', (q, r) => {

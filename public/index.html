@@ -40,7 +40,16 @@ label{display:block;font-size:12px;color:var(--mu);margin:8px 0 3px}
 table{width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px}td,th{padding:6px;border-bottom:1px solid var(--bd);text-align:left}
 .urow{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--bd)}.urow select{width:auto;max-width:55%}
 .chk{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--tx);margin:3px 0}.chk input{width:auto}
-@media(max-width:430px){#board{padding:0 8px 16px;gap:8px}header{padding:8px}.col{padding:6px}}
+@media(max-width:600px){
+ header{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;padding:8px}
+ #teamSel{grid-column:1/-1;width:100%!important;max-width:none!important}
+ #profileName{grid-column:1;min-width:0;overflow-wrap:anywhere}
+ #editName{grid-column:2;white-space:normal}
+ #tabs{grid-column:1/-1;flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;padding-bottom:3px}
+ #tabs button{flex:none}
+ #addDept{grid-column:1}#newTask{grid-column:2}
+ #board{padding:0 8px 16px;gap:8px}.col{padding:6px}
+}
 </style></head><body>
 <header><select id="teamSel" hidden style="width:auto;max-width:38%"></select><span id="profileName" class="meta" hidden></span><button id="editName" hidden>Изменить имя</button><div class="tabs" id="tabs"></div><button id="addDept" hidden>+ Отдел</button><button id="newTask" class="on">+ Задача</button></header>
 <div id="rem" hidden></div><div id="msg" hidden></div><div id="flt" class="tabs" style="padding:0 12px 8px"></div><div id="board"></div><dialog id="dlg"></dialog>
@@ -67,7 +76,7 @@ let S={me:{role:"none"},teams:[],team:null,invite:null,users:[],depts:[],tasks:[
 const setTeam=v=>{tid=String(v);try{localStorage.setItem("team",tid)}catch(e){}};const $=s=>document.querySelector(s);
 function h(t,p,...k){const e=document.createElement(t);for(const a in p||{})a.startsWith("on")?e[a]=p[a]:a==="class"?e.className=p[a]:e.setAttribute(a,p[a]);k.flat().forEach(c=>e.append(c));return e}
 const getInit=()=>{const f=freshInit();if(f){cacheInit(f);return f}return cachedInit()};
-async function api(m,p,b){const f=b instanceof FormData;const r=await fetch("/api/"+p,{method:m,headers:{"X-Init":getInit(),"X-Team":tid,...(b&&!f?{"Content-Type":"application/json"}:{})},body:f?b:b&&JSON.stringify(b)});if(!r.ok){let m="";try{m=(await r.json()).error}catch(e){}const err=new Error(m||"Ошибка "+r.status);err.status=r.status;throw err}return r.json()}
+async function api(m,p,b){const f=b instanceof FormData;const r=await fetch("/api/"+p,{method:m,headers:{"X-Init":getInit(),"X-Team":tid,"localtonet-skip-warning":"1",...(b&&!f?{"Content-Type":"application/json"}:{})},body:f?b:b&&JSON.stringify(b)});if(!r.ok){let m="";try{m=(await r.json()).error}catch(e){}const err=new Error(m||"Ошибка "+r.status);err.status=r.status;throw err}return r.json()}
 const rk=()=>RANK[S.me.role]||0,team=()=>S.users.filter(u=>RANK[u.role]>=1||u.id===S.me.id),nm=id=>(S.users.find(u=>u.id==id)||{}).name||(S.names||{})[id]||"—",
 fmt=d=>d.split("-").reverse().join("."),
 fmtAll=d=>!d?"":d.length>10?fmt(d.slice(0,10))+" "+d.slice(11):fmt(d);
